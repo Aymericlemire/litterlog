@@ -32,6 +32,23 @@ npm run preview
 
 Le dossier `dist/` contient le site statique à publier. Pendant le développement, `npm run dev` lance le serveur Vite.
 
+## Connexion Google (facultatif)
+
+LitterLog peut proposer « Continuer avec Google ». C’est **désactivé tant qu’aucun identifiant client n’est configuré**. Google sert à identifier la personne et à ouvrir son compte local sans mot de passe ; il ne synchronise rien (les données restent sur le téléphone) et demande internet au moment de la connexion. Le mot de passe, obligatoire à la création, permet toujours d’ouvrir l’application hors ligne.
+
+1. Sur https://console.cloud.google.com : créer un projet, puis **API et services > Écran de consentement OAuth** (type « Externe », nom de l’application, e-mail d’assistance), puis **Identifiants > Créer des identifiants > ID client OAuth > Application Web**.
+2. Dans « Origines JavaScript autorisées », ajouter l’adresse du site, par exemple `https://aymericlemire.github.io` (sans barre finale ni chemin).
+3. Copier l’ID client (il se termine par `.apps.googleusercontent.com` ; ce n’est pas un secret) et le déclarer dans GitHub :
+
+```bash
+gh variable set GOOGLE_CLIENT_ID --body "VOTRE_ID.apps.googleusercontent.com" --repo Aymericlemire/litterlog
+gh workflow run "Déployer sur GitHub Pages" --repo Aymericlemire/litterlog
+```
+
+En local, mettre la même valeur dans un fichier `.env.local` : `VITE_GOOGLE_CLIENT_ID=...`. Tant que l’application OAuth est en mode « Test », seuls les comptes Google ajoutés comme testeurs peuvent se connecter ; la passer en « Production » pour tout le monde.
+
+Dans l’application : à la création du compte (« Continuer avec Google », puis choix du mot de passe), ou plus tard dans Gestion > Compte pour lier Google à un compte existant. Seuls les comptes déjà liés peuvent se connecter avec Google.
+
 ## Installer chez les éleveurs
 
 L’application est publiée automatiquement sur GitHub Pages à chaque envoi sur la branche `main` (voir `.github/workflows/deploy.yml`) :
@@ -59,6 +76,7 @@ src/js/db.js               Données d’un compte (IndexedDB) et sauvegardes
 src/js/accounts.js         Comptes, mots de passe et clés d’accès
 src/js/catalog.js          Races, types de soins, produits et types de rappels
 src/js/pdf.js              Génération du carnet de suivi en PDF (jsPDF, chargé à la demande)
+src/js/google.js           Connexion Google (vérification du jeton d’identité, bouton Google)
 src/css/style.css          Styles mobile-first et impression
 ```
 
