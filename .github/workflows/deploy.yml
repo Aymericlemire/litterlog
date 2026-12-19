@@ -28,8 +28,9 @@ jobs:
       - run: npm run lint
       - run: npm run build
         env:
-          # Identifiant client Google (public). Défini dans GitHub : Settings > Variables > GOOGLE_CLIENT_ID
-          VITE_GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          # Réglages Supabase (valeurs publiques, définies dans GitHub : Settings > Secrets and variables > Variables)
+          VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

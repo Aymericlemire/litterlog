@@ -13,11 +13,16 @@
  */
 // Comptes du téléphone : création, mot de passe, clé d'accès (Face ID / empreinte)
 import {
-  checkPassword, createAccount, linkGoogle, listAccounts, loginWithGoogle, loginWithPasskey, migrateLegacyAccount,
-  passkeysAvailable, registerPasskey, removeAccountRecord, removePasskey, unlinkGoogle,
+  checkPassword, createAccount, listAccounts, loginWithPasskey, migrateLegacyAccount,
+  passkeysAvailable, registerPasskey, removeAccountRecord, removePasskey,
 } from "./accounts.js";
-// Connexion avec un compte Google (désactivée tant qu'aucun identifiant client n'est configuré)
-import { googleEnabled, mountGoogleButton } from "./google.js";
+// Comptes en ligne (Supabase : e-mail, Google) et synchronisation entre appareils. Désactivés tant que
+// le site n'est pas configuré (voir README).
+import {
+  cloudEnabled, currentUser, onAuthChange, sendPasswordReset, setNewPassword, signInWithGoogle,
+  signInWithPassword, signOut, signUp, getClient,
+} from "./cloud.js";
+import { runSync } from "./sync.js";
 // Fonctions d'accès aux données du compte connecté (définies dans db.js)
 import {
   addBreeder, addClient, addFinance, addHealthEvent, addMating, addPhoto, addReminder,
@@ -25,7 +30,7 @@ import {
   deleteLitter, deletePhoto, deletePuppy,
   listBreeders, listClients, listFinances, listHealthEvents, listLitters,
   listMatings, listPhotos, listPuppies, listReminders, listWeights,
-  quickWeigh, restoreBackup, setPuppyPlacement, useDatabase,
+  quickWeigh, restoreBackup, setChangeListener, setPuppyPlacement, useDatabase,
 } from "./db.js";
 // Listes de choix : races, types de soins et produits, types de rappels (voir catalog.js)
 import {
@@ -50,7 +55,8 @@ const tabLabels = { litter: "Portée", weigh: "Pesée", photos: "Photos", manage
 // detailId = animal dont la fiche détaillée est ouverte (null = fiche fermée).
 // account = compte connecté ; accounts = tous les comptes du téléphone (écran de connexion).
 const state = {
-  account: null, accounts: [], accessMode: "login", accessAccountId: null, passkeysOk: false, googleDraft: null,
+  account: null, accounts: [], accessMode: "login", accessAccountId: null, passkeysOk: false, notice: "",
+  sync: { status: "idle" },
   tab: "litter", section: "clients",
   litterId: null, litters: [], puppies: [], weights: [], health: [],
   reminders: [], clients: [], breeders: [], matings: [], finances: [], photos: [],
@@ -161,25 +167,137 @@ async function refreshData() {
 }
 
 // Démarrage : reprend l'ancien compte unique s'il existe, vérifie si les clés d'accès sont
-// utilisables sur cet appareil, puis affiche l'écran d'accès
+// utilisables sur cet appareil, reprend la session en ligne éventuelle, puis affiche l'écran d'accès
 async function openAccess() {
   try {
     await migrateLegacyAccount();
     state.passkeysOk = await passkeysAvailable();
+    state.accounts = await listAccounts();
+    if (cloudEnabled()) {
+      state.accessMode = state.accounts.length ? "login" : "cloud";
+      await startCloudAuth();
+      if (state.account) return;
+    }
     await showAccess();
   } catch (error) {
     root.innerHTML = `<main class="loading-screen"><div class="error-card">${esc(error.message)}</div></main>`;
   }
 }
 
-// Relit la liste des comptes du téléphone puis affiche l'écran d'accès
+// Relit la liste des comptes locaux du téléphone puis affiche l'écran d'accès
 async function showAccess(error = "") {
   state.accounts = await listAccounts();
   if (!state.accounts.some((account) => account.id === state.accessAccountId)) {
     state.accessAccountId = state.accounts[0]?.id ?? null;
   }
-  if (!state.accounts.length) state.accessMode = "create";
+  if (!state.accounts.length && !String(state.accessMode).startsWith("cloud")) {
+    state.accessMode = cloudEnabled() ? "cloud" : "create";
+  }
   renderAccess(error);
+}
+
+// ---------- Comptes en ligne ----------
+const CLOUD_MARKER = "litterlog.cloud.last";
+let cloudEntering = false;
+
+// Écoute les connexions (retour de Google, lien « mot de passe oublié ») et reprend la session déjà ouverte
+async function startCloudAuth() {
+  await onAuthChange(async (event, user) => {
+    if (event === "PASSWORD_RECOVERY") {
+      state.accessMode = "cloud-newpass";
+      if (!state.account) renderAccess();
+    } else if (event === "SIGNED_IN" && user) {
+      await enterCloud(user);
+    }
+  });
+  try {
+    const user = await currentUser();
+    if (user) await enterCloud(user);
+  } catch (error) {
+    // Pas de réseau : on reprend la dernière session en ligne connue sur cet appareil
+    const last = JSON.parse(localStorage.getItem(CLOUD_MARKER) ?? "null");
+    if (last && !navigator.onLine) await enterCloud(last);
+  }
+}
+
+// Ouvre l'application pour un utilisateur en ligne : sa base locale est dédiée, puis la synchronisation démarre
+async function enterCloud(user) {
+  if (state.account || cloudEntering || state.accessMode === "cloud-newpass") return;
+  cloudEntering = true;
+  try {
+    const name = user.user_metadata?.name || user.user_metadata?.full_name || user.email || "Mon compte";
+    const account = { id: user.id, name, email: user.email ?? "", dbName: `litterlog-cloud-${user.id}`, cloud: true, hasPasskey: false };
+    localStorage.setItem(CLOUD_MARKER, JSON.stringify({ id: user.id, email: account.email, user_metadata: { name } }));
+    state.notice = "";
+    await enterApp(account);
+  } finally {
+    cloudEntering = false;
+  }
+}
+
+// ---------- Synchronisation ----------
+let syncUserId = null;
+let syncTimer = null;
+let syncDebounce = null;
+let syncRunning = false;
+let syncAgain = false;
+
+const syncLabels = {
+  idle: "Synchronisé", syncing: "Synchronisation…", offline: "Hors ligne : modifications en attente", error: "Erreur de synchronisation",
+};
+const syncText = () => syncLabels[state.sync.status] ?? syncLabels.idle;
+// Texte de la pastille d'état en haut de l'écran
+function pillText() {
+  if (!state.account?.cloud) return "● Hors ligne";
+  return { idle: "● Synchronisé", syncing: "⟳ Synchro…", offline: "○ En attente", error: "! Erreur synchro" }[state.sync.status] ?? "● Synchronisé";
+}
+
+// Met à jour la pastille sans redessiner tout l'écran
+function setSync(status, extra = {}) {
+  state.sync = { status, ...extra };
+  const pill = root.querySelector(".offline-pill");
+  if (pill) { pill.textContent = pillText(); pill.dataset.status = status; }
+}
+
+const scheduleSync = (delay) => { clearTimeout(syncDebounce); syncDebounce = setTimeout(() => void doSync(false), delay); };
+const onNetworkBack = () => scheduleSync(300);
+
+function startSync(userId) {
+  stopSync();
+  syncUserId = userId;
+  setChangeListener(() => scheduleSync(2500)); // chaque modification locale déclenche un envoi différé
+  window.addEventListener("online", onNetworkBack);
+  syncTimer = setInterval(() => scheduleSync(0), 60_000);
+  scheduleSync(0);
+}
+
+function stopSync() {
+  clearInterval(syncTimer);
+  clearTimeout(syncDebounce);
+  setChangeListener(null);
+  window.removeEventListener("online", onNetworkBack);
+  syncUserId = null;
+}
+
+async function doSync(manual) {
+  if (!syncUserId) return;
+  if (!navigator.onLine) { setSync("offline"); return; }
+  if (syncRunning) { syncAgain = true; return; }
+  syncRunning = true;
+  setSync("syncing");
+  try {
+    const { pulled } = await runSync(await getClient(), syncUserId);
+    setSync("idle", { at: Date.now() });
+    // Des changements venus d'un autre appareil : on rafraîchit l'écran, sauf si l'utilisateur est en pleine saisie
+    const typing = document.activeElement?.matches?.("input, select, textarea");
+    if (pulled > 0 && !state.modal && !state.detailId && !state.lightbox && !typing) await render();
+  } catch (error) {
+    setSync("error", { message: error.message });
+    if (manual) toastError(error);
+  } finally {
+    syncRunning = false;
+    if (syncAgain) { syncAgain = false; scheduleSync(500); }
+  }
 }
 
 // Les premières versions créaient une portée d'exemple (6 chiots, des pesées). On la supprime automatiquement
@@ -211,93 +329,152 @@ async function enterApp(account) {
     selectedPuppy: null, detailId: null, lightbox: null, modal: "", error: "",
   });
   await render();
+  // Compte en ligne : la synchronisation démarre (réception des données des autres appareils, envoi des nôtres)
+  if (account.cloud) startSync(account.id);
   // Précharge en arrière-plan le générateur de PDF pour qu'il marche aussi sans connexion
   void import("./pdf.js").catch(() => {});
 }
 
 // Ferme la session : débranche la base, efface les données en mémoire, retour à l'écran d'accès
 async function leaveApp() {
+  const wasCloud = Boolean(state.account?.cloud);
+  if (wasCloud) {
+    stopSync();
+    localStorage.removeItem(CLOUD_MARKER);
+    await signOut();
+  }
   await closeDatabase();
   for (const url of photoUrls.values()) URL.revokeObjectURL(url);
   photoUrls.clear();
   Object.assign(state, {
     account: null, litters: [], puppies: [], weights: [], health: [], reminders: [],
-    clients: [], breeders: [], matings: [], finances: [], photos: [],
-    selectedPuppy: null, detailId: null, litterId: null, modal: "", error: "", accessMode: "login", googleDraft: null,
+    clients: [], breeders: [], matings: [], finances: [], photos: [], sync: { status: "idle" },
+    selectedPuppy: null, detailId: null, litterId: null, modal: "", error: "", notice: "",
+    accessMode: wasCloud && cloudEnabled() ? "cloud" : "login",
   });
   await showAccess();
 }
 
-// Réponses du bouton Google sur l'écran d'accès (l'identité a déjà été vérifiée par google.js)
-async function googleLoginIdentity(identity) { await enterApp(await loginWithGoogle(identity)); }
-function googleCreateIdentity(identity) { state.googleDraft = identity; renderAccess(); }
-const googleAccessError = (error) => renderAccess(error.message);
+// Contenu des écrans de compte en ligne : connexion, création, mot de passe oublié, nouveau mot de passe
+function cloudBody(errorHtml) {
+  const notice = state.notice ? `<p class="notice-text" role="status">${esc(state.notice)}</p>` : "";
+  const google = `<button class="button button--google button--wide" data-action="cloud-google"><span class="google-g">G</span> Continuer avec Google</button>`;
+  const emailField = `<label>Adresse e-mail<input name="email" type="email" autocomplete="email" required></label>`;
+  if (state.accessMode === "cloud-create") {
+    return `
+      <h1>Créer un compte en ligne</h1>
+      <p class="muted">Retrouvez votre élevage sur tous vos appareils.</p>
+      ${errorHtml}
+      ${google}
+      <p class="divider"><span>ou avec une adresse e-mail</span></p>
+      <form data-form="cloud-create">
+        <label>Nom de l’éleveur<input name="name" autocomplete="name" required maxlength="100"></label>
+        ${emailField}
+        <label>Mot de passe<input name="password" type="password" minlength="8" autocomplete="new-password" required><small>8 caractères minimum.</small></label>
+        <button class="button button--primary button--wide" type="submit">Créer mon compte</button>
+      </form>
+      <button class="link-button" data-action="show-cloud">← J’ai déjà un compte</button>`;
+  }
+  if (state.accessMode === "cloud-reset") {
+    return `
+      <h1>Mot de passe oublié</h1>
+      <p class="muted">Entrez votre adresse e-mail : nous vous envoyons un lien pour choisir un nouveau mot de passe.</p>
+      ${notice}${errorHtml}
+      <form data-form="cloud-reset">
+        ${emailField}
+        <button class="button button--primary button--wide" type="submit">Envoyer le lien</button>
+      </form>
+      <button class="link-button" data-action="show-cloud">← Retour à la connexion</button>`;
+  }
+  if (state.accessMode === "cloud-newpass") {
+    return `
+      <h1>Nouveau mot de passe</h1>
+      <p class="muted">Choisissez votre nouveau mot de passe.</p>
+      ${errorHtml}
+      <form data-form="cloud-newpass">
+        <label>Nouveau mot de passe<input name="password" type="password" minlength="8" autocomplete="new-password" required autofocus></label>
+        <button class="button button--primary button--wide" type="submit">Enregistrer et me connecter</button>
+      </form>`;
+  }
+  return `
+    <h1>Connexion</h1>
+    <p class="muted">Retrouvez votre élevage sur tous vos appareils.</p>
+    ${notice}${errorHtml}
+    ${google}
+    <p class="divider"><span>ou avec votre e-mail</span></p>
+    <form data-form="cloud-login">
+      ${emailField}
+      <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="button button--primary button--wide" type="submit">Se connecter</button>
+    </form>
+    <button class="link-button" data-action="show-cloud-reset">Mot de passe oublié ?</button>
+    <button class="link-button" data-action="show-cloud-create">＋ Créer un compte en ligne</button>
+    <button class="link-button link-button--muted" data-action="show-local">Utiliser un compte local (hors ligne, sans synchronisation)</button>`;
+}
 
-// Écran d'accès : choix du compte + mot de passe, Face ID / empreinte ou Google, ou création d'un compte
+// Écran d'accès : comptes en ligne, ou comptes locaux (choix du compte + mot de passe / Face ID / création)
 function renderAccess(error = "") {
+  const errorHtml = error ? `<p class="error-text" role="alert">${esc(error)}</p>` : "";
+  const online = cloudEnabled() && String(state.accessMode).startsWith("cloud");
+  const toCloud = cloudEnabled() ? `<button class="link-button" data-action="show-cloud">☁ Se connecter avec un compte en ligne (Google, e-mail)</button>` : "";
   const creating = state.accessMode === "create" || state.accounts.length === 0;
   const selected = state.accounts.find((account) => account.id === state.accessAccountId) ?? null;
-  const errorHtml = error ? `<p class="error-text" role="alert">${esc(error)}</p>` : "";
-  const draft = state.googleDraft;
   let body;
-  if (creating) {
+  if (online) {
+    body = cloudBody(errorHtml);
+  } else if (creating) {
     const hasOthers = state.accounts.length > 0;
-    const googleCreate = googleEnabled() && !draft
-      ? `<div class="google-slot" id="google-create"></div><p class="divider"><span>ou avec une adresse e-mail</span></p>`
-      : "";
     body = `
-      <h1>${hasOthers ? "Nouveau compte" : "Créer votre compte"}</h1>
+      <h1>${hasOthers ? "Nouveau compte local" : "Créer votre compte"}</h1>
       <p class="muted">${hasOthers
         ? "Chaque compte a ses propres données, séparées des autres."
         : "Créez un accès local pour commencer à gérer votre élevage."}</p>
       ${errorHtml}
-      ${googleCreate}
       <form data-form="access-create">
-        ${draft ? `<p class="google-badge">✓ Compte Google vérifié : <strong>${esc(draft.email)}</strong><br><small>Choisissez un mot de passe : il permet d’ouvrir l’application sans internet.</small></p>` : ""}
-        <label>Nom de l’éleveur<input name="name" autocomplete="name" required maxlength="100" value="${esc(draft?.name ?? "")}" ${draft ? "" : "autofocus"}></label>
-        <label>Adresse e-mail<input name="email" type="email" autocomplete="email" required value="${esc(draft?.email ?? "")}" ${draft ? "readonly" : ""}></label>
-        <label>Mot de passe<input name="password" type="password" minlength="8" autocomplete="new-password" required ${draft ? "autofocus" : ""}>
+        <label>Nom de l’éleveur<input name="name" autocomplete="name" required maxlength="100" autofocus></label>
+        <label>Adresse e-mail<input name="email" type="email" autocomplete="email" required></label>
+        <label>Mot de passe<input name="password" type="password" minlength="8" autocomplete="new-password" required>
           <small>8 caractères minimum. Votre mot de passe reste sur cet appareil.</small></label>
         <button class="button button--primary button--wide" type="submit">Créer mon compte</button>
       </form>
-      ${hasOthers || draft ? `<button class="link-button" data-action="show-login">← Retour à la connexion</button>` : ""}`;
+      ${hasOthers ? `<button class="link-button" data-action="show-login">← Retour à la connexion</button>` : ""}
+      ${toCloud}`;
   } else {
     const chips = state.accounts.map((account) => `
       <button type="button" role="radio" aria-checked="${account.id === selected.id}" class="account-chip ${account.id === selected.id ? "selected" : ""}" data-pick-account="${account.id}">
         <span class="avatar">${esc(account.name.trim().charAt(0).toUpperCase() || "?")}</span>
         <span class="chip-text"><strong>${esc(account.name)}</strong><small>${esc(account.email)}</small></span>
-        ${account.hasPasskey ? '<span title="Clé d’accès activée">🔑</span>' : ""}${account.hasGoogle ? '<span title="Google lié">G</span>' : ""}
+        ${account.hasPasskey ? '<span title="Clé d’accès activée">🔑</span>' : ""}
       </button>`).join("");
-    // Connexions rapides : clé d'accès et/ou Google, suivies d'un séparateur avant le mot de passe
-    const quick = [
-      selected.hasPasskey && state.passkeysOk
-        ? `<button class="button button--soft button--wide" data-action="passkey-login">🔑 Se connecter avec Face ID / empreinte</button>` : "",
-      googleEnabled() ? `<div class="google-slot" id="google-login"></div>` : "",
-    ].filter(Boolean).join("");
+    const passkeyButton = selected.hasPasskey && state.passkeysOk
+      ? `<button class="button button--soft button--wide" data-action="passkey-login">🔑 Se connecter avec Face ID / empreinte</button><p class="divider"><span>ou avec le mot de passe</span></p>`
+      : "";
     body = `
       <h1>Bon retour</h1>
       <p class="muted">${state.accounts.length > 1 ? "Choisissez votre compte." : "Connectez-vous pour retrouver vos données."}</p>
       ${errorHtml}
       <div class="account-list" role="radiogroup" aria-label="Comptes sur cet appareil">${chips}</div>
-      ${quick}${quick ? `<p class="divider"><span>ou avec le mot de passe</span></p>` : ""}
+      ${passkeyButton}
       <form data-form="access-login">
         <input type="hidden" name="accountId" value="${esc(selected.id)}">
         <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
         <button class="button button--primary button--wide" type="submit">Se connecter</button>
       </form>
-      <button class="link-button" data-action="show-create">＋ Ajouter un autre compte</button>`;
+      <button class="link-button" data-action="show-create">＋ Ajouter un autre compte local</button>
+      ${toCloud}`;
   }
+  const privacy = online
+    ? "<strong>Marche aussi hors ligne.</strong> Vos données sont enregistrées sur ce téléphone puis synchronisées avec votre compte."
+    : "<strong>Compte local.</strong> Les comptes et les données restent sur ce téléphone, sans synchronisation.";
   root.innerHTML = `
     <main class="access-page">
       <div class="access-card">
         <div class="brand-mark brand-mark--large">🐾</div>
         <p class="eyebrow">Votre carnet d’élevage</p>
         ${body}
-        <p class="privacy-note"><strong>100 % hors ligne.</strong> Les comptes et les données restent sur ce téléphone, sans synchronisation.</p>
+        <p class="privacy-note">${privacy}</p>
       </div>
     </main>`;
-  void mountGoogleButton(root.querySelector("#google-login"), googleLoginIdentity, googleAccessError);
-  void mountGoogleButton(root.querySelector("#google-create"), googleCreateIdentity, googleAccessError);
 }
 
 // Cadre commun à tous les écrans : en-tête, contenu, barre de navigation, fenêtres ouvertes
@@ -308,7 +485,7 @@ function shell(content) {
       <header class="app-header">
         <button class="brand" data-action="home" aria-label="Retour à la portée"><span class="brand-mark">🐾</span><span>Litter<span>Log</span></span></button>
         <div class="header-right">
-          <span class="offline-pill">● Hors ligne</span>
+          <span class="offline-pill" data-status="${state.sync.status}">${esc(pillText())}</span>
           <button class="icon-button" data-action="install-app" aria-label="Installer LitterLog" title="Installer l’application">↓</button>
           <button class="icon-button" data-action="logout" aria-label="Se déconnecter" title="Se déconnecter">↪</button>
         </div>
@@ -482,7 +659,7 @@ function renderManagement() {
       <div class="finance-summary"><div><small>Recettes</small><strong>${money(income)}</strong></div><div><small>Dépenses</small><strong>${money(expenses)}</strong></div><div><small>Solde</small><strong class="${income - expenses < 0 ? "negative-text" : "positive-text"}">${money(income - expenses)}</strong></div></div>
       ${rows || `<p class="empty-inline">Aucune écriture financière.</p>`}`;
   } else {
-    // Section « Compte » : clé d'accès, sauvegarde et suppression du compte
+    // Section « Compte » : compte en ligne (synchronisation) ou compte local (clé d'accès, suppression), et sauvegarde
     const account = state.account;
     const passkeyBlock = !state.passkeysOk
       ? `<p class="empty-inline">Les clés d’accès (Face ID, empreinte) ne sont pas disponibles ici : elles demandent un téléphone avec verrouillage d’écran et une connexion HTTPS.</p>`
@@ -491,31 +668,29 @@ function renderManagement() {
            <button class="button button--soft button--wide" data-action="passkey-disable">Désactiver la clé d’accès</button>`
         : `<button class="button button--soft button--wide" data-action="passkey-enable">🔑 Activer Face ID / empreinte</button>
            <p class="empty-inline">Le mot de passe reste utilisable. La clé d’accès évite de le retaper à chaque ouverture.</p>`;
-    // Connexion Google : visible seulement si un identifiant client Google est configuré pour ce site
-    const googleBlock = !googleEnabled() ? "" : `<h3 class="subheading">Connexion Google</h3>${account.hasGoogle
-      ? `<article class="record-card"><strong>G · Google lié</strong><span>${esc(account.googleEmail)}</span></article>
-         <button class="button button--soft button--wide" data-action="google-unlink">Dissocier Google</button>`
-      : `<div class="google-slot" id="google-link"></div>
-         <p class="empty-inline">Liez votre compte Google pour vous connecter sans mot de passe (internet requis). Vos données restent sur ce téléphone.</p>`}`;
-    content = `<div class="section-title-row"><div><h2>Mon compte</h2><p>${esc(account.name)} · ${esc(account.email)}</p></div></div>
-      <h3 class="subheading">Connexion rapide</h3>${passkeyBlock}
-      ${googleBlock}
-      <h3 class="subheading">Sauvegarde locale</h3>
-      <p class="empty-inline">Exportez vos données et photos avant de changer de téléphone ou de vider le navigateur.</p>
+    const top = account.cloud
+      ? `<div class="section-title-row"><div><h2>Mon compte en ligne</h2><p>${esc(account.name)} · ${esc(account.email)}</p></div></div>
+         <h3 class="subheading">Synchronisation</h3>
+         <article class="record-card"><strong>${esc(syncText())}</strong><span>Vos données sont enregistrées sur ce téléphone puis synchronisées avec votre compte : vous les retrouvez sur vos autres appareils.</span></article>
+         <button class="button button--soft button--wide" data-action="sync-now">⟳ Synchroniser maintenant</button>`
+      : `<div class="section-title-row"><div><h2>Mon compte</h2><p>${esc(account.name)} · ${esc(account.email)}</p></div></div>
+         <h3 class="subheading">Connexion rapide</h3>${passkeyBlock}`;
+    const bottom = account.cloud
+      ? `<h3 class="subheading">Session</h3>
+         <button class="button button--soft button--wide" data-action="logout">Se déconnecter</button>
+         <button class="button button--danger-soft button--wide" data-action="wipe-device">Effacer les données de cet appareil</button>
+         <p class="privacy-note">Vos données restent dans votre compte en ligne : elles se retéléchargent à la prochaine connexion.</p>`
+      : `<h3 class="subheading">Zone sensible</h3>
+         <button class="button button--danger-soft button--wide" data-modal="delete-account">Supprimer ce compte et ses données</button>`;
+    content = `${top}
+      <h3 class="subheading">Sauvegarde</h3>
+      <p class="empty-inline">Exportez vos données et photos : utile pour changer de compte ou garder une copie de sécurité.</p>
       <button class="button button--primary button--wide" data-action="backup-export">Télécharger la sauvegarde JSON</button>
       <label class="button button--soft button--wide file-button">Restaurer une sauvegarde<input type="file" accept="application/json,.json" data-backup-import></label>
-      <p class="privacy-note">La restauration remplace les données de ce compte, mais conserve le compte lui-même.</p>
-      <h3 class="subheading">Zone sensible</h3>
-      <button class="button button--danger-soft button--wide" data-modal="delete-account">Supprimer ce compte et ses données</button>`;
+      <p class="privacy-note">La restauration remplace les données de ce compte${account.cloud ? " (et, après synchronisation, celles de votre compte en ligne)" : ""}.${account.cloud ? " Pour récupérer les données d’un ancien compte local : téléchargez sa sauvegarde, puis restaurez-la ici." : ""}</p>
+      ${bottom}`;
   }
   shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Outils pour l’éleveur</p><h1>Gestion</h1><p>Contacts, reproduction, finances et compte.</p></header><div class="management-tabs">${tabButtons}</div><div class="management-content">${content}</div></section>`);
-    // Section « Compte » : le bouton Google de liaison est dessiné par Google dans l'emplacement prévu
-    if (state.section === "account" && googleEnabled() && !state.account.hasGoogle) {
-      void mountGoogleButton(root.querySelector("#google-link"), async (identity) => {
-        state.account = await linkGoogle(state.account.id, identity);
-        await render();
-      }, toastError);
-    }
 }
 
 // Propriétaire / adoptant d'un animal (contact choisi dans Gestion > Clients), s'il existe
@@ -834,11 +1009,23 @@ root.addEventListener("click", async (event) => {
   const action = target.dataset.action;
   if (action === "home") { state.tab = "litter"; state.detailId = null; await render(); }
   else if (action === "logout") { await leaveApp(); }
-  else if (action === "show-create") { state.accessMode = "create"; renderAccess(); }
-  else if (action === "show-login") { state.accessMode = "login"; state.googleDraft = null; renderAccess(); }
-  else if (action === "google-unlink") {
-    if (!confirm("Dissocier Google de ce compte ? Vous pourrez toujours vous connecter avec votre mot de passe.")) return;
-    try { state.account = await unlinkGoogle(state.account.id); await render(); } catch (error) { toastError(error); }
+  else if (action === "show-create") { state.accessMode = "create"; state.notice = ""; renderAccess(); }
+  else if (action === "show-login") { state.accessMode = "login"; renderAccess(); }
+  else if (action === "show-local") { state.accessMode = state.accounts.length ? "login" : "create"; renderAccess(); }
+  else if (["show-cloud", "show-cloud-create", "show-cloud-reset"].includes(action)) {
+    state.accessMode = { "show-cloud": "cloud", "show-cloud-create": "cloud-create", "show-cloud-reset": "cloud-reset" }[action];
+    state.notice = "";
+    renderAccess();
+  }
+  else if (action === "cloud-google") {
+    // Google : redirection vers Google, puis retour sur l'application déjà connecté
+    try { await signInWithGoogle(); } catch (error) { renderAccess(error.message); }
+  }
+  else if (action === "sync-now") { await doSync(true); await render(); }
+  else if (action === "wipe-device") {
+    if (!confirm("Effacer les données de cet appareil et vous déconnecter ? Vos données restent dans votre compte en ligne et se retéléchargeront à la prochaine connexion. Les modifications pas encore synchronisées seraient perdues.")) return;
+    const dbName = state.account.dbName;
+    try { await doSync(true); await leaveApp(); await deleteDatabase(dbName); } catch (error) { toastError(error); }
   }
   else if (action === "passkey-login") {
     // Face ID / empreinte : le téléphone signe un défi, accounts.js vérifie la signature
@@ -964,12 +1151,34 @@ root.addEventListener("submit", async (event) => {
   const button = form.querySelector('button[type="submit"], button:not([type])');
   if (button) button.disabled = true;
   try {
-    if (kind === "access-login" || kind === "access-create") {
-      // Connexion par mot de passe ou création de compte : on ouvre la session puis on s'arrête là
+    if (kind === "cloud-login" || kind === "cloud-create") {
+      // Compte en ligne : e-mail + mot de passe. À la création, Supabase peut exiger de confirmer l'e-mail.
+      const result = kind === "cloud-login"
+        ? await signInWithPassword(data.email, data.password)
+        : await signUp(data.name, data.email, data.password);
+      if (result.session && result.user) {
+        await enterCloud(result.user);
+      } else {
+        state.accessMode = "cloud";
+        state.notice = "Compte créé. Un e-mail de confirmation vient de vous être envoyé : cliquez sur le lien qu’il contient, puis connectez-vous.";
+        renderAccess();
+      }
+      return;
+    } else if (kind === "cloud-reset") {
+      await sendPasswordReset(data.email);
+      state.notice = "Si cette adresse correspond à un compte, un e-mail vient d’être envoyé avec le lien de réinitialisation.";
+      renderAccess();
+      return;
+    } else if (kind === "cloud-newpass") {
+      await setNewPassword(data.password);
+      state.accessMode = "cloud";
+      await enterCloud(await currentUser());
+      return;
+    } else if (kind === "access-login" || kind === "access-create") {
+      // Compte local : connexion par mot de passe ou création, on ouvre la session puis on s'arrête là
       const account = kind === "access-login"
         ? await checkPassword(data.accountId, data.password)
-        : await createAccount(data.name, data.email, data.password, state.googleDraft);
-      state.googleDraft = null;
+        : await createAccount(data.name, data.email, data.password);
       await enterApp(account);
       return;
     } else if (kind === "delete-account") {
@@ -1058,7 +1267,7 @@ root.addEventListener("submit", async (event) => {
     await render();
   } catch (error) {
     state.busy = false;
-    if (kind === "access-login" || kind === "access-create") renderAccess(error.message);
+    if (kind.startsWith("cloud-") || kind === "access-login" || kind === "access-create") renderAccess(error.message);
     else toastError(error);
   } finally {
     state.busy = false;

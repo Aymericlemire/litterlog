@@ -17,7 +17,7 @@ LitterLog est une PWA mobile-first écrite en HTML, CSS et JavaScript natifs. El
 - Carnet de suivi en vrai fichier PDF (A4, plusieurs pages si besoin) à télécharger ou partager (WhatsApp, e-mail…) : photo, identité, parents, propriétaire, courbe et historique complet des pesées, carnet de santé, prochaines échéances et album photo.
 - Mises à jour automatiques : l’application vérifie la dernière version à chaque ouverture et propose d’actualiser.
 
-Les comptes et leurs données ne sont ni hébergés ni synchronisés : ils n’existent que sur le téléphone où ils ont été créés. Il n’y a donc pas de « mot de passe oublié » possible, et la connexion est un verrou d’accès à l’application, pas un chiffrement des données. Les clés d’accès demandent HTTPS et un téléphone avec verrouillage d’écran. Les rappels sont affichés dans l’application ; ils ne déclenchent pas de notification système.
+Les comptes locaux et leurs données n’existent que sur le téléphone où ils ont été créés : pas de « mot de passe oublié » possible, et la connexion est un verrou d’accès, pas un chiffrement. Pour retrouver ses données sur plusieurs appareils, utiliser un compte en ligne (voir plus bas). Les clés d’accès demandent HTTPS et un téléphone avec verrouillage d’écran. Les rappels sont affichés dans l’application ; ils ne déclenchent pas de notification système.
 
 ## Développer et construire
 
@@ -32,22 +32,36 @@ npm run preview
 
 Le dossier `dist/` contient le site statique à publier. Pendant le développement, `npm run dev` lance le serveur Vite.
 
-## Connexion Google (facultatif)
+## Comptes en ligne et synchronisation (Supabase, facultatif)
 
-LitterLog peut proposer « Continuer avec Google ». C’est **désactivé tant qu’aucun identifiant client n’est configuré**. Google sert à identifier la personne et à ouvrir son compte local sans mot de passe ; il ne synchronise rien (les données restent sur le téléphone) et demande internet au moment de la connexion. Le mot de passe, obligatoire à la création, permet toujours d’ouvrir l’application hors ligne.
+Par défaut, LitterLog fonctionne avec des **comptes locaux** (données uniquement sur le téléphone). En configurant un projet **Supabase** gratuit, les éleveurs peuvent aussi créer un **compte en ligne** (e-mail + mot de passe, ou **Google**) et **retrouver leurs données sur tous leurs appareils**. Les données restent d’abord enregistrées sur le téléphone : l’application marche hors ligne et se synchronise dès qu’internet revient. Tant que Supabase n’est pas configuré, rien de tout cela n’apparaît.
 
-1. Sur https://console.cloud.google.com : créer un projet, puis **API et services > Écran de consentement OAuth** (type « Externe », nom de l’application, e-mail d’assistance), puis **Identifiants > Créer des identifiants > ID client OAuth > Application Web**.
-2. Dans « Origines JavaScript autorisées », ajouter l’adresse du site, par exemple `https://aymericlemire.github.io` (sans barre finale ni chemin).
-3. Copier l’ID client (il se termine par `.apps.googleusercontent.com` ; ce n’est pas un secret) et le déclarer dans GitHub :
+### Mise en place (environ 15 minutes, une seule fois)
+
+1. **Créer le projet** sur https://supabase.com (gratuit) : *New project*. Noter la région et le mot de passe de la base (inutile ensuite).
+2. **Créer les tables** : *SQL Editor > New query*, coller le contenu de [`supabase/setup.sql`](supabase/setup.sql), *Run*. Cela crée la table des enregistrements, la sécurité (chaque utilisateur ne voit que ses données) et le dossier privé des photos.
+3. **Autoriser le site** : *Authentication > URL Configuration* : *Site URL* = `https://aymericlemire.github.io/litterlog/` et ajouter la même adresse dans *Redirect URLs*.
+4. **E-mail + mot de passe** : fonctionne tout de suite. Par défaut Supabase demande de confirmer l’adresse e-mail (réglable dans *Authentication > Providers > Email*). Le plan gratuit limite l’envoi d’e-mails ; pour un usage intensif, configurer un SMTP (*Authentication > SMTP Settings*).
+5. **Google** (facultatif) : sur https://console.cloud.google.com, créer un *ID client OAuth* de type *Application Web* ; dans *URI de redirection autorisés*, ajouter `https://<votre-projet>.supabase.co/auth/v1/callback`. Puis dans Supabase : *Authentication > Providers > Google* : activer et coller l’ID client et le code secret (ils ne vont que dans Supabase, jamais dans le code du site).
+6. **Relier le site** : copier dans *Project Settings > API* l’**URL du projet** et la clé **anon public** (ces deux valeurs sont publiques par conception), puis :
 
 ```bash
-gh variable set GOOGLE_CLIENT_ID --body "VOTRE_ID.apps.googleusercontent.com" --repo Aymericlemire/litterlog
+gh variable set SUPABASE_URL --body "https://xxxx.supabase.co" --repo Aymericlemire/litterlog
+gh variable set SUPABASE_ANON_KEY --body "eyJ..." --repo Aymericlemire/litterlog
 gh workflow run "Déployer sur GitHub Pages" --repo Aymericlemire/litterlog
 ```
 
-En local, mettre la même valeur dans un fichier `.env.local` : `VITE_GOOGLE_CLIENT_ID=...`. Tant que l’application OAuth est en mode « Test », seuls les comptes Google ajoutés comme testeurs peuvent se connecter ; la passer en « Production » pour tout le monde.
+En local, mettre les mêmes valeurs dans `.env.local` : `VITE_SUPABASE_URL=...` et `VITE_SUPABASE_ANON_KEY=...`.
 
-Dans l’application : à la création du compte (« Continuer avec Google », puis choix du mot de passe), ou plus tard dans Gestion > Compte pour lier Google à un compte existant. Seuls les comptes déjà liés peuvent se connecter avec Google.
+### Fonctionnement et limites
+
+- Chaque modification est enregistrée sur le téléphone, puis envoyée en arrière-plan (la pastille en haut indique l’état : synchronisé, en cours, en attente, erreur). Gestion > Compte permet de synchroniser à la main.
+- Si le même enregistrement est modifié sur deux appareils, la dernière synchronisation l’emporte ; une modification pas encore envoyée sur un appareil n’est jamais écrasée par la réception.
+- Les photos sont stockées dans un dossier privé du compte (1 Go gratuit chez Supabase, les photos sont compressées avant envoi).
+- Un projet Supabase gratuit est **mis en pause après 7 jours sans activité** ; il se réactive depuis le tableau de bord.
+- Les comptes locaux existants restent utilisables. Pour récupérer leurs données dans un compte en ligne : Gestion > Compte > *Télécharger la sauvegarde* sur le compte local, puis *Restaurer une sauvegarde* sur le compte en ligne.
+- Un utilisateur peut effacer les données de son appareil ; la suppression définitive d’un compte en ligne se fait depuis le tableau de bord Supabase (*Authentication > Users*).
+- Si une session en ligne est ouverte et que l’appareil est hors ligne, l’application s’ouvre avec la dernière session (comme toute application connectée) ; la déconnexion est dans Gestion > Compte.
 
 ## Installer chez les éleveurs
 
@@ -76,7 +90,9 @@ src/js/db.js               Données d’un compte (IndexedDB) et sauvegardes
 src/js/accounts.js         Comptes, mots de passe et clés d’accès
 src/js/catalog.js          Races, types de soins, produits et types de rappels
 src/js/pdf.js              Génération du carnet de suivi en PDF (jsPDF, chargé à la demande)
-src/js/google.js           Connexion Google (vérification du jeton d’identité, bouton Google)
+src/js/cloud.js            Comptes en ligne (Supabase : e-mail, Google, mot de passe oublié)
+src/js/sync.js             Synchronisation des données avec le compte en ligne
+supabase/setup.sql         Tables, sécurité et stockage photos à créer dans Supabase
 src/css/style.css          Styles mobile-first et impression
 ```
 

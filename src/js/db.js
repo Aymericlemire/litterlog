@@ -11,17 +11,26 @@
  *
  * Ce fichier ne dessine rien : app.js l'appelle pour lire/écrire.
  * Avant toute lecture/écriture, il faut appeler useDatabase(nom) (fait à la connexion).
+ *
+ * Synchronisation (comptes en ligne) : chaque modification est aussi inscrite dans une "boîte d'envoi"
+ * (store "outbox"). sync.js l'envoie au serveur quand internet est disponible puis la vide. Un compte
+ * local ne synchronise rien : sa boîte d'envoi se remplit simplement, sans effet.
  */
-const DB_VERSION = 1;
-// "Tables" de la base : toutes sont incluses dans les sauvegardes
+const DB_VERSION = 2;
+// "Tables" de la base : toutes sont incluses dans les sauvegardes et la synchronisation
 const DATA_STORES = [
   "litters", "puppies", "weights", "healthEvents", "photos",
   "clients", "breeders", "matings", "finances", "reminders",
 ];
+// Stores techniques (clé "key") : boîte d'envoi et petites informations de synchronisation
+const SYSTEM_STORES = ["outbox", "meta"];
 
 // Nom de la base du compte connecté et connexion ouverte (réutilisée entre les appels)
 let currentDbName = null;
 let databasePromise = null;
+// Fonction appelée après chaque modification locale (sert à déclencher la synchronisation)
+let changeListener = null;
+export function setChangeListener(listener) { changeListener = listener; }
 
 // Choisit la base du compte qui vient de se connecter
 export function useDatabase(name) {
@@ -62,6 +71,11 @@ function openDatabase() {
           database.createObjectStore(name, { keyPath: "id" });
         }
       }
+      for (const name of SYSTEM_STORES) {
+        if (!database.objectStoreNames.contains(name)) {
+          database.createObjectStore(name, { keyPath: "key" });
+        }
+      }
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(new Error("La base locale ne peut pas être ouverte."));
@@ -82,25 +96,33 @@ async function read(storeName, action) {
   return requestResult(action(transaction.objectStore(storeName)));
 }
 
-async function write(storeName, action) {
+// Note dans la boîte d'envoi qu'un enregistrement a été créé/modifié ("upsert") ou supprimé ("delete")
+function outboxEntry(store, id, op) {
+  return { key: `${store}:${id}`, store, id, op, at: `${Date.now()}-${Math.random()}` };
+}
+
+// Écrit un enregistrement ET l'inscrit dans la boîte d'envoi, dans la même transaction (tout ou rien)
+async function write(storeName, action, recordId, op = "upsert") {
   const database = await openDatabase();
-  const transaction = database.transaction(storeName, "readwrite");
+  const transaction = database.transaction([storeName, "outbox"], "readwrite");
   const completed = new Promise((resolve, reject) => {
     transaction.oncomplete = resolve;
     transaction.onerror = () => reject(transaction.error ?? new Error("Échec de l’enregistrement local."));
     transaction.onabort = () => reject(transaction.error ?? new Error("Enregistrement local annulé."));
   });
   const request = action(transaction.objectStore(storeName));
+  transaction.objectStore("outbox").put(outboxEntry(storeName, recordId, op));
   const result = await requestResult(request);
   await completed;
+  changeListener?.();
   return result;
 }
 
 // Outils génériques : get = un élément, all = tous, put = créer/modifier, add = créer
 const get = (store, id) => read(store, (table) => table.get(id));
 const all = (store) => read(store, (table) => table.getAll());
-const put = (store, value) => write(store, (table) => table.put(value));
-const add = (store, value) => write(store, (table) => table.add(value));
+const put = (store, value) => write(store, (table) => table.put(value), value.id);
+const add = (store, value) => write(store, (table) => table.add(value), value.id);
 
 // Identifiant unique et aléatoire pour chaque enregistrement
 function newId() {
@@ -154,22 +176,27 @@ export async function createPuppy(input) {
 async function deleteMatching(conditions) {
   const database = await openDatabase();
   const names = Object.keys(conditions);
-  const transaction = database.transaction(names, "readwrite");
+  const transaction = database.transaction([...names, "outbox"], "readwrite");
   const completed = new Promise((resolve, reject) => {
     transaction.oncomplete = resolve;
     transaction.onerror = () => reject(transaction.error ?? new Error("Suppression impossible."));
     transaction.onabort = () => reject(transaction.error ?? new Error("Suppression annulée."));
   });
+  const outbox = transaction.objectStore("outbox");
   for (const name of names) {
     const store = transaction.objectStore(name);
     store.openCursor().onsuccess = (event) => {
       const cursor = event.target.result;
       if (!cursor) return;
-      if (conditions[name](cursor.value)) cursor.delete();
+      if (conditions[name](cursor.value)) {
+        outbox.put(outboxEntry(name, cursor.value.id, "delete")); // la suppression sera répercutée en ligne
+        cursor.delete();
+      }
       cursor.continue();
     };
   }
   await completed;
+  changeListener?.();
 }
 
 // Supprime un animal avec ses pesées, soins, photos et rappels
@@ -369,7 +396,8 @@ export async function createBackup() {
   for (const store of DATA_STORES) {
     contents[store] = await all(store);
   }
-  contents.photos = await Promise.all(contents.photos.map(async (photo) => ({
+  // Les photos pas encore téléchargées sur cet appareil (blob absent) ne peuvent pas être sauvegardées
+  contents.photos = await Promise.all(contents.photos.filter((photo) => photo.blob).map(async (photo) => ({
     ...photo, photo_data: await blobToDataUrl(photo.blob), blob: undefined,
   })));
   return {
@@ -389,15 +417,22 @@ export async function restoreBackup(backup) {
     if (!Array.isArray(backup.contents[store])) throw new Error(`La sauvegarde est incomplète (${store}).`);
   }
   const database = await openDatabase();
-  const transaction = database.transaction(DATA_STORES, "readwrite");
+  const transaction = database.transaction([...DATA_STORES, "outbox"], "readwrite");
+  const outbox = transaction.objectStore("outbox");
   for (const storeName of DATA_STORES) {
     const store = transaction.objectStore(storeName);
+    // Ce qui existait avant et n'est pas dans la sauvegarde doit aussi disparaître en ligne
+    const kept = new Set(backup.contents[storeName].map((record) => record.id));
+    store.getAllKeys().onsuccess = (event) => {
+      for (const key of event.target.result) if (!kept.has(key)) outbox.put(outboxEntry(storeName, key, "delete"));
+    };
     store.clear();
     for (const record of backup.contents[storeName]) {
       const restored = storeName === "photos"
         ? { ...record, blob: dataUrlToBlob(record.photo_data), photo_data: undefined }
         : record;
       store.put(restored);
+      outbox.put(outboxEntry(storeName, record.id, "upsert"));
     }
   }
   await new Promise((resolve, reject) => {
@@ -405,4 +440,52 @@ export async function restoreBackup(backup) {
     transaction.onerror = () => reject(transaction.error ?? new Error("La restauration a échoué."));
     transaction.onabort = () => reject(transaction.error ?? new Error("La restauration a été annulée."));
   });
+  changeListener?.();
+}
+
+// --- Pour la synchronisation (utilisé par sync.js) -----------------------------------------
+export const syncStores = DATA_STORES;
+export const readRecord = (store, id) => get(store, id);
+export const readAllRecords = (store) => all(store);
+export const listOutbox = () => read("outbox", (table) => table.getAll());
+
+// Écriture / suppression SANS passer par la boîte d'envoi : ce sont des données reçues du serveur
+export async function putRaw(store, record) {
+  const database = await openDatabase();
+  const transaction = database.transaction(store, "readwrite");
+  transaction.objectStore(store).put(record);
+  await new Promise((resolve, reject) => { transaction.oncomplete = resolve; transaction.onerror = transaction.onabort = () => reject(transaction.error); });
+}
+
+export async function deleteRaw(store, id) {
+  const database = await openDatabase();
+  const transaction = database.transaction(store, "readwrite");
+  transaction.objectStore(store).delete(id);
+  await new Promise((resolve, reject) => { transaction.oncomplete = resolve; transaction.onerror = transaction.onabort = () => reject(transaction.error); });
+}
+
+// Y a-t-il une modification locale pas encore envoyée pour cet enregistrement ?
+export async function hasPending(store, id) {
+  return Boolean(await read("outbox", (table) => table.get(`${store}:${id}`)));
+}
+
+// Retire de la boîte d'envoi les entrées envoyées, sauf si elles ont été modifiées entre-temps
+export async function removeOutbox(entries) {
+  const database = await openDatabase();
+  const transaction = database.transaction("outbox", "readwrite");
+  const table = transaction.objectStore("outbox");
+  for (const entry of entries) {
+    table.get(entry.key).onsuccess = (event) => {
+      if (event.target.result?.at === entry.at) table.delete(entry.key);
+    };
+  }
+  await new Promise((resolve, reject) => { transaction.oncomplete = resolve; transaction.onerror = transaction.onabort = () => reject(transaction.error); });
+}
+
+export const getMeta = async (key) => (await read("meta", (table) => table.get(key)))?.value;
+export async function setMeta(key, value) {
+  const database = await openDatabase();
+  const transaction = database.transaction("meta", "readwrite");
+  transaction.objectStore("meta").put({ key, value });
+  await new Promise((resolve, reject) => { transaction.oncomplete = resolve; transaction.onerror = transaction.onabort = () => reject(transaction.error); });
 }

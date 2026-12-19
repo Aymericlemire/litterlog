@@ -102,8 +102,6 @@ function summarize(record) {
     email: record.email,
     dbName: record.db_name,
     hasPasskey: Boolean(record.passkey),
-    hasGoogle: Boolean(record.google),
-    googleEmail: record.google?.email ?? "",
   };
 }
 
@@ -154,20 +152,15 @@ async function hashPassword(password, salt, iterations) {
   return toHex(new Uint8Array(bits));
 }
 
-// Crée un compte. "google" (facultatif) est une identité Google déjà vérifiée par google.js : le compte
-// y est alors lié dès la création. Le mot de passe reste obligatoire pour pouvoir ouvrir l'app hors ligne.
-export async function createAccount(name, email, password, google = null) {
+// Crée un compte local (données uniquement sur ce téléphone, protégées par ce mot de passe)
+export async function createAccount(name, email, password) {
   const cleanName = name.trim();
-  const cleanEmail = (google?.email ?? email).trim().toLowerCase();
+  const cleanEmail = email.trim().toLowerCase();
   if (!cleanName || cleanName.length > 100) throw new Error("Indiquez un nom de 1 à 100 caractères.");
   if (!/^[^@\s]+@[^@\s]+$/.test(cleanEmail)) throw new Error("Saisissez une adresse e-mail valide.");
   if (password.length < 8) throw new Error("Le mot de passe doit contenir au moins 8 caractères.");
-  const existing = await allRecords();
-  if (existing.some((record) => record.email === cleanEmail)) {
+  if ((await allRecords()).some((record) => record.email === cleanEmail)) {
     throw new Error("Un compte existe déjà avec cette adresse e-mail sur cet appareil.");
-  }
-  if (google && existing.some((record) => record.google?.sub === google.sub)) {
-    throw new Error("Ce compte Google est déjà lié à un compte de cet appareil.");
   }
   const id = crypto.randomUUID();
   const salt = randomBytes(16);
@@ -180,37 +173,9 @@ export async function createAccount(name, email, password, google = null) {
     iterations: PBKDF2_ITERATIONS,
     db_name: `litterlog-data-${id}`,
     passkey: null,
-    google: google ? { sub: google.sub, email: google.email, linked_at: new Date().toISOString() } : null,
     created_at: new Date().toISOString(),
   };
   await saveRecord(record);
-  return summarize(record);
-}
-
-// ---------- Compte Google (identité déjà vérifiée par google.js) ----------
-// Lie un compte Google à un compte existant (un compte Google ne peut servir qu'à un seul compte local)
-export async function linkGoogle(accountId, identity) {
-  const record = await requireRecord(accountId);
-  const owner = (await allRecords()).find((item) => item.google?.sub === identity.sub);
-  if (owner && owner.id !== record.id) throw new Error("Ce compte Google est déjà lié à un autre compte de cet appareil.");
-  record.google = { sub: identity.sub, email: identity.email, linked_at: new Date().toISOString() };
-  await saveRecord(record);
-  return summarize(record);
-}
-
-export async function unlinkGoogle(accountId) {
-  const record = await requireRecord(accountId);
-  record.google = null;
-  await saveRecord(record);
-  return summarize(record);
-}
-
-// Connexion : retrouve le compte local lié à cette identité Google
-export async function loginWithGoogle(identity) {
-  const record = (await allRecords()).find((item) => item.google?.sub === identity.sub);
-  if (!record) {
-    throw new Error("Aucun compte de cet appareil n’est lié à ce compte Google. Connectez-vous avec votre mot de passe, puis liez Google dans Gestion > Compte.");
-  }
   return summarize(record);
 }
 

@@ -210,10 +210,12 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .link-button { display: block; width: 100%; min-height: 44px; margin-top: 8px; border: 0; background: transparent; color: #4a6b52; font-size: 12px; font-weight: 700; }
 .button--danger { background: #b4412f; color: #fff; }
 .button--danger-soft { border: 1px solid #efd3cb; background: #fff3ef; color: #a34635; }
-.google-slot { display: flex; min-height: 44px; align-items: center; justify-content: center; margin: 6px 0; }
-.google-slot--error { color: #a34635; font-size: 11px; text-align: center; }
-.google-badge { margin: 0 0 4px; border-radius: 12px; background: #eaf4ec; padding: 9px 11px; color: #2f5a3b; font-size: 12px; line-height: 1.5; }
-.google-badge small { color: #5c7a64; font-size: 10px; }
+.button--google { border: 1px solid #dadce0; background: #fff; color: #3c4043; }
+.google-g { display: inline-grid; width: 20px; height: 20px; place-items: center; border-radius: 50%; background: conic-gradient(#ea4335 0 25%, #fbbc05 0 50%, #34a853 0 75%, #4285f4 0); color: #fff; font-size: 11px; font-weight: 900; }
+.notice-text { margin: 12px 0 0; border-radius: 12px; background: #eaf4ec; padding: 10px 12px; color: #2f5a3b; font-size: 12px; font-weight: 600; line-height: 1.5; }
+.link-button--muted { color: #7b877d; font-size: 11px; font-weight: 600; }
+.offline-pill[data-status="syncing"] { color: #3c6b8a; }
+.offline-pill[data-status="error"] { border-color: #efd3cb; color: #a34635; }
 .link-button--danger { color: #a34635; }
 
 /* ===== Photos : pastille ronde de l'animal, zone d'ajout, visionneuse ===== */

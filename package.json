@@ -6,12 +6,13 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "lint": "node --check src/js/app.js && node --check src/js/db.js && node --check src/js/accounts.js && node --check src/js/catalog.js && node --check src/js/pdf.js && node --check src/js/google.js"
+    "lint": "node --check src/js/app.js && node --check src/js/db.js && node --check src/js/accounts.js && node --check src/js/catalog.js && node --check src/js/pdf.js && node --check src/js/cloud.js && node --check src/js/sync.js"
   },
   "devDependencies": {
     "vite": "^6.0.0"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.1",
     "jspdf": "^4.2.1"
   }
 }
