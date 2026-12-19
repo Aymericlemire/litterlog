@@ -107,61 +107,6 @@ function newId() {
   return crypto.randomUUID();
 }
 
-function toLocalDate(date) {
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return local.toISOString().slice(0, 10);
-}
-
-// Au premier lancement (base vide) : crée une portée de démonstration de 6 chiots avec leurs pesées
-export async function initializeData() {
-  await openDatabase();
-  const litters = await all("litters");
-  if (litters.length) return;
-
-  const today = new Date();
-  const birth = new Date(today);
-  birth.setDate(birth.getDate() - 14);
-  const litterId = newId();
-  await add("litters", {
-    id: litterId,
-    name: "Portée Automne 2026",
-    species: "chien",
-    breed: "Golden Retriever",
-    birth_date: toLocalDate(birth),
-    mother_name: "Nala",
-    father_name: "Oscar",
-    created_at: new Date().toISOString(),
-  });
-
-  const profiles = [
-    ["Atlas", "blue", "M", 410, 840, 45],
-    ["Bella", "pink", "F", 390, 795, 38],
-    ["Charlie", "green", "M", 380, 680, 2],
-    ["Daisy", "yellow", "F", 400, 810, 42],
-    ["Elliot", "orange", "M", 395, 770, 34],
-    ["Fleur", "purple", "F", 385, 735, 31],
-  ];
-
-  for (const [index, [name, collar_color, sex, birth_weight_g, current, gain]] of profiles.entries()) {
-    const puppyId = newId();
-    await add("puppies", {
-      id: puppyId, litter_id: litterId, name, collar_color, sex, birth_weight_g,
-      markings: "", status: "disponible", owner_client_id: null, rank: index,
-      latest_weight_g: current, previous_weight_g: current - gain,
-    });
-    for (const daysAgo of [14, 10, 7, 3, 1, 0]) {
-      const recordDate = new Date(today);
-      recordDate.setDate(recordDate.getDate() - daysAgo);
-      const progress = (14 - daysAgo) / 14;
-      let weight_g = Math.round(birth_weight_g + (current - birth_weight_g) * progress);
-      if (daysAgo === 1) weight_g = current - gain;
-      await add("weights", {
-        id: newId(), puppy_id: puppyId, weight_g, recorded_at: recordDate.toISOString(), note: "",
-      });
-    }
-  }
-}
-
 // --- Portées et animaux --------------------------------------------------------------------
 // Les animaux sont triés par "rank" (ordre de création) pour que la liste ne change pas d'ordre.
 export const listLitters = async () => (await all("litters"))
@@ -196,6 +141,56 @@ export async function createPuppy(input) {
     recorded_at: new Date().toISOString(), note: "Poids de naissance",
   });
   return puppy;
+}
+
+// --- Suppressions (en cascade) -------------------------------------------------------------
+// Supprime d'un coup, dans une seule transaction, les enregistrements qui satisfont les conditions
+// données par store : { nomDuStore: (enregistrement) => booléen }. Tout réussit ou rien ne change.
+async function deleteMatching(conditions) {
+  const database = await openDatabase();
+  const names = Object.keys(conditions);
+  const transaction = database.transaction(names, "readwrite");
+  const completed = new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error ?? new Error("Suppression impossible."));
+    transaction.onabort = () => reject(transaction.error ?? new Error("Suppression annulée."));
+  });
+  for (const name of names) {
+    const store = transaction.objectStore(name);
+    store.openCursor().onsuccess = (event) => {
+      const cursor = event.target.result;
+      if (!cursor) return;
+      if (conditions[name](cursor.value)) cursor.delete();
+      cursor.continue();
+    };
+  }
+  await completed;
+}
+
+// Supprime un animal avec ses pesées, soins, photos et rappels
+export async function deletePuppy(puppyId) {
+  const isHis = (record) => record.puppy_id === puppyId;
+  await deleteMatching({
+    puppies: (record) => record.id === puppyId,
+    weights: isHis, healthEvents: isHis, photos: isHis, reminders: isHis,
+  });
+}
+
+// Supprime une portée avec tous ses animaux et leurs données, ses rappels et ses écritures financières
+export async function deleteLitter(litterId) {
+  const puppyIds = new Set((await listPuppies(litterId)).map((puppy) => puppy.id));
+  const ofPuppy = (record) => puppyIds.has(record.puppy_id);
+  await deleteMatching({
+    litters: (record) => record.id === litterId,
+    puppies: (record) => record.litter_id === litterId,
+    weights: ofPuppy, healthEvents: ofPuppy, photos: ofPuppy,
+    reminders: (record) => record.litter_id === litterId || ofPuppy(record),
+    finances: (record) => record.litter_id === litterId,
+  });
+}
+
+export async function deletePhoto(photoId) {
+  await deleteMatching({ photos: (record) => record.id === photoId });
 }
 
 // --- Pesées --------------------------------------------------------------------------------
@@ -259,12 +254,13 @@ export async function addPhoto(input) {
 
 export const listReminders = async (litterId) => (await all("reminders"))
   .filter((reminder) => !reminder.completed && reminder.litter_id === litterId)
-  .sort((a, b) => a.reminder_date.localeCompare(b.reminder_date));
+  .sort((a, b) => `${a.reminder_date} ${a.reminder_time || "00:00"}`.localeCompare(`${b.reminder_date} ${b.reminder_time || "00:00"}`));
 
 export async function addReminder(input) {
   const reminder = {
     id: newId(), litter_id: input.litterId, puppy_id: input.puppyId || null,
     title: input.title.trim(), reminder_date: input.reminderDate,
+    reminder_type: input.type || "autre", reminder_time: input.time || "",
     notes: input.notes || "", completed: false,
   };
   await add("reminders", reminder);

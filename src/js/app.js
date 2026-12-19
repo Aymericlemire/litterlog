@@ -20,10 +20,15 @@ import {
 import {
   addBreeder, addClient, addFinance, addHealthEvent, addMating, addPhoto, addReminder,
   closeDatabase, completeReminder, createBackup, createLitter, createPuppy, deleteDatabase,
-  initializeData, listBreeders, listClients, listFinances, listHealthEvents, listLitters,
+  deleteLitter, deletePhoto, deletePuppy,
+  listBreeders, listClients, listFinances, listHealthEvents, listLitters,
   listMatings, listPhotos, listPuppies, listReminders, listWeights,
   quickWeigh, restoreBackup, setPuppyPlacement, useDatabase,
 } from "./db.js";
+// Listes de choix : races, types de soins et produits, types de rappels (voir catalog.js)
+import {
+  BREEDS, HEALTH_LABELS, HEALTH_TYPES, REMINDER_FOR_HEALTH, REMINDER_LABELS, REMINDER_TYPES, healthProducts,
+} from "./catalog.js";
 // Vite intègre automatiquement ce fichier de styles au build
 import "../css/style.css";
 
@@ -35,11 +40,8 @@ const collarColors = {
   yellow: ["Jaune", "#e0aa20"], orange: ["Orange", "#e77d32"],
   purple: ["Violet", "#8b68c7"], red: ["Rouge", "#da5b50"],
 };
-// Types d'événements de santé : clé en base → libellé affiché
-const eventLabels = {
-  vermifuge: "Vermifuge", vaccin: "Vaccin", puce: "Identification",
-  yeux_ouverts: "Yeux ouverts", soin: "Soin",
-};
+// Types d'événements de santé : clé en base → libellé affiché (liste complète dans catalog.js)
+const eventLabels = HEALTH_LABELS;
 // Onglets de la barre de navigation du bas
 const tabLabels = { litter: "Portée", weigh: "Pesée", photos: "Photos", manage: "Gestion", share: "Partager" };
 // Mémoire de l'application. selectedPuppy = animal choisi (pesée/partage) ;
@@ -50,7 +52,7 @@ const state = {
   tab: "litter", section: "clients",
   litterId: null, litters: [], puppies: [], weights: [], health: [],
   reminders: [], clients: [], breeders: [], matings: [], finances: [], photos: [],
-  selectedPuppy: null, detailId: null, modal: "", error: "", busy: false, installPrompt: null,
+  selectedPuppy: null, detailId: null, lightbox: null, modal: "", error: "", busy: false, installPrompt: null,
 };
 // Adresses temporaires des photos (créées à partir des fichiers stockés)
 const photoUrls = new Map();
@@ -97,6 +99,48 @@ function collar(color) {
   return `<span class="collar-dot" style="--collar:${hex}" title="Collier ${name}"></span>`;
 }
 
+// Adresse affichable d'une photo (créée une seule fois à partir du fichier stocké)
+function photoUrl(photo) {
+  let url = photoUrls.get(photo.id);
+  if (!url) { url = URL.createObjectURL(photo.blob); photoUrls.set(photo.id, url); }
+  return url;
+}
+
+// Photos d'un animal, de la plus récente à la plus ancienne
+function photosOf(puppyId) {
+  return state.photos
+    .filter((photo) => photo.puppy_id === puppyId && photo.blob)
+    .sort((a, b) => b.taken_at.localeCompare(a.taken_at));
+}
+
+// Pastille ronde d'un animal : sa dernière photo si elle existe, sinon son initiale.
+// L'anneau reprend la couleur du collier.
+function avatar(puppy, size = "") {
+  const [name, hex] = collarColors[puppy.collar_color] ?? ["Gris", "#849087"];
+  const photo = photosOf(puppy.id)[0];
+  const inside = photo ? `<img src="${photoUrl(photo)}" alt="">` : esc(puppy.name.trim().charAt(0).toUpperCase());
+  return `<span class="puppy-avatar ${size}" style="--collar:${hex}" title="Collier ${name}">${inside}</span>`;
+}
+
+// Listes de suggestions de races (une par espèce), utilisées par les champs « Race »
+function breedDatalists() {
+  return Object.entries(BREEDS).map(([species, list]) =>
+    `<datalist id="breeds-${species}">${list.map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist>`,
+  ).join("");
+}
+
+// Une portée est nécessaire pour ajouter un animal, un rappel ou une écriture financière
+function requireLitter() {
+  const litter = currentLitter();
+  if (!litter) throw new Error("Créez d’abord une portée.");
+  return litter;
+}
+
+// Reconnaît la portée d'exemple que créaient les toutes premières versions de l'application
+function isDemoLitter(litter) {
+  return litter.name === "Portée Automne 2026" && litter.mother_name === "Nala" && litter.father_name === "Oscar";
+}
+
 // Recharge depuis la base locale toutes les listes utiles à l'écran
 async function refreshData() {
   state.litters = await listLitters();
@@ -138,10 +182,9 @@ async function showAccess(error = "") {
 // Ouvre la session d'un compte : branche SA base de données, puis affiche l'application
 async function enterApp(account) {
   useDatabase(account.dbName);
-  await initializeData();
   Object.assign(state, {
     account, tab: "litter", section: "clients", litterId: null,
-    selectedPuppy: null, detailId: null, modal: "", error: "",
+    selectedPuppy: null, detailId: null, lightbox: null, modal: "", error: "",
   });
   await render();
 }
@@ -240,6 +283,7 @@ function shell(content) {
       </nav>
       ${state.modal ? renderModal() : ""}
       ${state.detailId ? renderPuppyDetail() : ""}
+      ${state.lightbox ? renderLightbox() : ""}
     </div>`;
 }
 
@@ -251,7 +295,7 @@ function daysOld(date) {
 // Onglet « Portée » : alertes (pas pesé depuis 24 h ou gain < 5 g), rappels, liste des animaux
 async function renderDashboard() {
   const litter = currentLitter();
-  if (!litter) return shell(`<div class="empty-card"><h1>Bienvenue dans LitterLog</h1><p>Créez votre premier carnet de portée.</p><button class="button button--primary" data-modal="litter">Créer une portée</button></div>`);
+  if (!litter) return shell(`<div class="empty-card"><div class="empty-icon">🐾</div><h1>Bienvenue dans LitterLog</h1><p>Votre carnet est vide pour l’instant. Créez votre première portée, puis ajoutez-y vos chiots ou chatons.</p><button class="button button--primary" data-modal="litter">Créer ma première portée</button></div>`);
   const litters = state.litters;
   const puppiesWithWeights = await Promise.all(state.puppies.map(async (puppy) => ({
     puppy, weights: await listWeights(puppy.id),
@@ -266,7 +310,10 @@ async function renderDashboard() {
     const delta = Math.round((new Date(`${reminder.reminder_date}T12:00:00`) - new Date(`${todayString()}T12:00:00`)) / 86_400_000);
     const when = delta < 0 ? `En retard de ${Math.abs(delta)} j` : delta === 0 ? "Aujourd’hui" : delta === 1 ? "Demain" : `Dans ${delta} jours`;
     const puppy = state.puppies.find((item) => item.id === reminder.puppy_id);
-    return `<li><span class="reminder-check">◷</span><div class="grow"><strong>${esc(reminder.title)}</strong><small>${when} · ${shortDate(reminder.reminder_date)}${puppy ? ` · ${esc(puppy.name)}` : ""}</small></div><button class="icon-button small" data-complete-reminder="${reminder.id}" aria-label="Terminer le rappel">✓</button></li>`;
+    const typeLabel = REMINDER_LABELS[reminder.reminder_type];
+    const details = [typeLabel && !reminder.title.startsWith(typeLabel) ? typeLabel : "", `${when} · ${shortDate(reminder.reminder_date)}${reminder.reminder_time ? ` à ${reminder.reminder_time}` : ""}`, puppy?.name]
+      .filter(Boolean).map(esc).join(" · ");
+    return `<li><span class="reminder-check">◷</span><div class="grow"><strong>${esc(reminder.title)}</strong><small>${details}</small></div><button class="icon-button small" data-complete-reminder="${reminder.id}" aria-label="Terminer le rappel">✓</button></li>`;
   }).join("");
 
   const cards = puppiesWithWeights.map(({ puppy, weights }) => {
@@ -278,7 +325,7 @@ async function renderDashboard() {
       ? `<span class="variation neutral">À peser</span>`
       : `<span class="variation ${change >= 0 ? "positive" : "negative"}">${change >= 0 ? "+" : ""}${change} g · ${percent.toFixed(1)}%</span>`;
     return `<button class="puppy-row" data-puppy="${puppy.id}">
-      ${collar(puppy.collar_color)}
+      ${avatar(puppy)}
       <span class="puppy-name"><strong>${esc(puppy.name)}</strong><small>${puppy.sex === "M" ? "Mâle" : "Femelle"} · né à ${puppy.birth_weight_g} g</small></span>
       <span class="puppy-stats"><strong>${latest ?? "—"} <small>g</small></strong>${variation}</span><span class="chevron">›</span>
     </button>`;
@@ -295,6 +342,7 @@ async function renderDashboard() {
         <select data-change-litter aria-label="Choisir une portée">${litters.map((item) => `<option value="${item.id}" ${item.id === litter.id ? "selected" : ""}>${esc(item.name)}</option>`).join("")}</select>
         <span class="species-chip">${esc(litter.breed)}</span><span class="species-chip">J+${daysOld(litter.birth_date)}</span>
       </div>
+      ${isDemoLitter(litter) ? `<div class="alert-card demo-card"><strong>Portée d’exemple</strong><p>Cette portée a été créée automatiquement par une ancienne version, pour la démonstration. Supprimez-la pour repartir d’une page blanche.</p><button class="button button--danger-soft button--small" data-action="delete-litter">Supprimer la portée d’exemple</button></div>` : ""}
       ${alerts.length ? `<div class="alert-card" role="status"><strong>À surveiller · ${alerts.length}</strong><p>${alerts.map(({ puppy, weights }) => {
         const change = weights[0] && weights[1] ? weights[0].weight_g - weights[1].weight_g : null;
         return `${collarColors[puppy.collar_color]?.[0] ?? "Collier"} · ${esc(puppy.name)} : ${change === null ? "à peser" : `+${change} g depuis la dernière pesée`}`;
@@ -305,6 +353,7 @@ async function renderDashboard() {
       </section>
       <div class="section-title-row puppy-list-heading"><div><h2>Les ${animal} <span class="count">(${state.puppies.length})</span></h2><p>Leur croissance, jour après jour.</p></div><div class="button-group"><button class="icon-button" data-modal="puppy" aria-label="Ajouter un ${currentAnimalWord(true)}">＋</button></div></div>
       <div class="puppy-list">${cards || `<div class="empty-card"><p>Aucun ${currentAnimalWord(true)} dans cette portée.</p><button class="button button--soft" data-modal="puppy">Ajouter le premier</button></div>`}</div>
+      ${isDemoLitter(litter) ? "" : `<button class="link-button link-button--danger" data-action="delete-litter">Supprimer cette portée</button>`}
     </section>`;
   shell(content);
 }
@@ -328,17 +377,28 @@ function renderWeigh() {
   </section>`);
 }
 
-// Onglet « Photos » : galerie de toutes les photos de la portée
+// Onglet « Photos » : galerie de toutes les photos + ajout rapide (appareil photo ou galerie du téléphone)
 function renderPhotos() {
-  const photos = state.photos.map((photo) => {
+  const sorted = state.photos.filter((photo) => photo.blob).sort((a, b) => b.taken_at.localeCompare(a.taken_at));
+  const tiles = sorted.map((photo) => {
     const puppy = state.puppies.find((item) => item.id === photo.puppy_id);
-    if (!photo.blob) return "";
-    let url = photoUrls.get(photo.id);
-    if (!url) { url = URL.createObjectURL(photo.blob); photoUrls.set(photo.id, url); }
-    return `<button class="photo-tile" data-puppy="${puppy?.id ?? ""}"><img src="${url}" alt="${esc(photo.caption || `Photo de ${puppy?.name ?? "l’animal"}`)}"><span><strong>${esc(puppy?.name ?? "")}</strong><small>${esc(photo.caption || "Un souvenir tout doux")}</small></span></button>`;
+    if (!puppy) return "";
+    return `<button class="photo-tile" data-open-photo="${photo.id}"><img src="${photoUrl(photo)}" alt="${esc(photo.caption || `Photo de ${puppy.name}`)}"><span><strong>${esc(puppy.name)}</strong><small>${shortDate(photo.taken_at)}</small></span></button>`;
   }).join("");
-  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Les petits souvenirs</p><h1>Galerie photos</h1><p>Tous les moments de la portée, réunis ici.</p></header>
-    ${photos ? `<div class="photo-grid">${photos}</div>` : `<div class="empty-card"><div class="empty-icon">▧</div><h2>La galerie attend ses premiers souvenirs</h2><p>Ajoutez des photos depuis la fiche de chaque ${currentAnimalWord(true)}.</p>${state.puppies[0] ? `<button class="button button--soft" data-puppy="${state.puppies[0].id}">Ouvrir une fiche</button>` : ""}</div>`}
+  const target = state.puppies.find((puppy) => puppy.id === state.selectedPuppy) ?? state.puppies[0];
+  const uploader = state.puppies.length ? `
+    <div class="photo-uploader">
+      <label class="field-label">Ajouter une photo pour
+        <select data-gallery-target>${state.puppies.map((puppy) => `<option value="${puppy.id}" ${puppy.id === target.id ? "selected" : ""}>${esc(puppy.name)}</option>`).join("")}</select>
+      </label>
+      <div class="two-fields">
+        <label class="button button--primary file-button">📷 Prendre une photo<input type="file" accept="image/*" capture="environment" data-photo-upload="gallery"></label>
+        <label class="button button--soft file-button">🖼 Mes photos<input type="file" accept="image/*" multiple data-photo-upload="gallery"></label>
+      </div>
+    </div>` : `<div class="empty-card"><p>Ajoutez d’abord un ${currentAnimalWord(true)} à votre portée pour pouvoir lui associer des photos.</p></div>`;
+  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Les petits souvenirs</p><h1>Galerie photos</h1><p>Toutes les photos de vos ${currentAnimalWord()}, réunies ici.</p></header>
+    ${uploader}
+    ${tiles ? `<div class="photo-grid">${tiles}</div>` : (state.puppies.length ? `<div class="empty-card"><div class="empty-icon">▧</div><h2>Aucune photo pour l’instant</h2><p>Prenez la première photo ci-dessus, ou choisissez-en dans la galerie de votre téléphone.</p></div>` : "")}
   </section>`);
 }
 
@@ -395,12 +455,13 @@ function renderManagement() {
 // Carte récapitulative du propriétaire (c'est elle qui est imprimée / enregistrée en PDF)
 function ownerCard(puppy) {
   const litter = state.litters.find((item) => item.id === puppy.litter_id);
+  const photo = photosOf(puppy.id)[0];
   return `<article class="owner-card">
-    <div class="owner-card-header"><span class="owner-kicker">LitterLog · carnet de portée</span><h2>${esc(puppy.name)}</h2><p>${esc(litter?.breed ?? "")} · ${puppy.sex === "M" ? "Mâle" : "Femelle"} · collier ${collarColors[puppy.collar_color]?.[0] ?? "—"}</p>
+    <div class="owner-card-header">${photo ? `<img class="owner-photo" src="${photoUrl(photo)}" alt="Photo de ${esc(puppy.name)}">` : ""}<span class="owner-kicker">LitterLog · carnet de portée</span><h2>${esc(puppy.name)}</h2><p>${esc(litter?.breed ?? "")} · ${puppy.sex === "M" ? "Mâle" : "Femelle"} · collier ${collarColors[puppy.collar_color]?.[0] ?? "—"}</p>
       <div class="owner-metrics"><span><small>Naissance</small><strong>${shortDate(litter?.birth_date, { day: "numeric", month: "long", year: "numeric" })}</strong></span><span><small>Poids actuel</small><strong>${puppy.latest_weight_g ?? puppy.birth_weight_g} g</strong></span></div>
     </div>
     <div class="owner-card-body"><h3>Évolution du poids</h3>${weightSvg(state.weights)}
-      <h3>Carnet de santé</h3>${state.health.length ? `<ul>${state.health.map((event) => `<li>${esc(event.title)} · ${eventLabels[event.event_type] ?? "Soin"} · ${shortDate(event.event_date)}</li>`).join("")}</ul>` : `<p>Aucun soin consigné.</p>`}
+      <h3>Carnet de santé</h3>${state.health.length ? `<ul>${state.health.map((event) => `<li>${esc(event.title)} · ${esc(eventLabels[event.event_type] ?? "Soin")} · ${shortDate(event.event_date)}${event.notes ? ` — ${esc(event.notes)}` : ""}</li>`).join("")}</ul>` : `<p>Aucun soin consigné.</p>`}
       <footer>Avec douceur, ${esc(litter?.name ?? "")} · LitterLog hors ligne</footer>
     </div></article>`;
 }
@@ -431,10 +492,11 @@ async function render() {
   return renderShare();
 }
 
-// Génère un champ de formulaire (libellé + input) pour éviter de répéter le HTML
+// Génère un champ de formulaire (libellé + input) pour éviter de répéter le HTML.
+// "list" relie le champ à une liste de suggestions (<datalist>) : on peut choisir ou taper librement.
 function field(name, label, options = {}) {
-  const { type = "text", required = false, value = "", placeholder = "", min = "", step = "" } = options;
-  return `<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${required ? "required" : ""} ${min ? `min="${min}"` : ""} ${step ? `step="${step}"` : ""}></label>`;
+  const { type = "text", required = false, value = "", placeholder = "", min = "", step = "", list = "" } = options;
+  return `<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${required ? "required" : ""} ${min ? `min="${min}"` : ""} ${step ? `step="${step}"` : ""} ${list ? `list="${list}" autocomplete="off"` : ""}></label>`;
 }
 
 // Fenêtres de saisie (nouvelle portée, animal, rappel, client, reproducteur, saillie, écriture financière)
@@ -443,7 +505,9 @@ function renderModal() {
   const head = (title) => `<div class="modal-heading"><h2>${title}</h2><button class="icon-button" data-action="close-modal" aria-label="Fermer">×</button></div>`;
   if (state.modal === "litter") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="litter">${head("Nouvelle portée")}
     ${field("name", "Nom de la portée", { required: true, placeholder: "Ex. Portée du printemps" })}
-    <div class="two-fields"><label>Espèce<select name="species"><option value="chien">Chien</option><option value="chat">Chat</option></select></label>${field("breed", "Race", { required: true, placeholder: "Ex. Golden Retriever" })}</div>
+    <label>Espèce<select name="species"><option value="chien">Chien</option><option value="chat">Chat</option></select></label>
+    ${field("breed", "Race", { required: true, placeholder: "Choisissez dans la liste ou tapez", list: "breeds-chien" })}
+    ${breedDatalists()}
     ${field("birthDate", "Date de naissance", { type: "date", required: true, value: todayString() })}
     <div class="two-fields">${field("motherName", "Mère")}${field("fatherName", "Père")}</div>
     <button class="button button--primary button--wide">Créer la portée</button></form></div>`;
@@ -451,10 +515,12 @@ function renderModal() {
     ${field("name", "Nom", { required: true })}
     <div class="two-fields"><label>Sexe<select name="sex"><option value="M">Mâle</option><option value="F">Femelle</option></select></label><label>Collier<select name="collarColor">${Object.entries(collarColors).map(([key, value]) => `<option value="${key}">${value[0]}</option>`).join("")}</select></label></div>
     ${field("birthWeightG", "Poids de naissance (g)", { type: "number", min: "1", step: "1", required: true })}
+    <label class="button button--soft file-button"><span class="file-label">📷 Ajouter une photo (facultatif)</span><input type="file" accept="image/*" name="photo"></label>
     <button class="button button--primary button--wide">Créer la fiche</button></form></div>`;
-  if (state.modal === "reminder") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="reminder">${head("Nouveau rappel")}
-    ${field("title", "Rappel", { required: true, placeholder: "Ex. Prochain vermifuge" })}
-    ${field("reminderDate", "Date", { type: "date", value: todayString(), required: true })}
+  if (state.modal === "reminder") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="reminder">${head("Nouveau rappel / rendez-vous")}
+    <label>Type<select name="reminderType">${REMINDER_TYPES.map((type) => `<option value="${type.key}">${esc(type.label)}</option>`).join("")}</select></label>
+    ${field("title", "Précisions (facultatif)", { placeholder: "Ex. Dr Martin, 2e injection" })}
+    <div class="two-fields">${field("reminderDate", "Date", { type: "date", value: todayString(), required: true })}${field("reminderTime", "Heure (facultatif)", { type: "time" })}</div>
     <label>Animal (facultatif)<select name="puppyId"><option value="">Toute la portée</option>${state.puppies.map((puppy) => `<option value="${puppy.id}">${esc(puppy.name)}</option>`).join("")}</select></label>
     <button class="button button--primary button--wide">Enregistrer le rappel</button></form></div>`;
   if (state.modal === "client") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="client">${head("Nouveau contact")}
@@ -462,8 +528,11 @@ function renderModal() {
     ${field("email", "E-mail", { type: "email" })}${field("phone", "Téléphone", { type: "tel" })}
     <button class="button button--primary button--wide">Enregistrer le contact</button></form></div>`;
   if (state.modal === "breeder") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="breeder">${head("Nouveau reproducteur")}
-    ${field("name", "Nom", { required: true })}${field("breed", "Race", { required: true })}
-    <div class="two-fields"><label>Espèce<select name="species"><option value="chien" ${litter?.species === "chien" ? "selected" : ""}>Chien</option><option value="chat" ${litter?.species === "chat" ? "selected" : ""}>Chat</option></select></label><label>Sexe<select name="sex"><option value="F">Femelle</option><option value="M">Mâle</option></select></label></div>
+    ${field("name", "Nom", { required: true })}
+    <label>Espèce<select name="species"><option value="chien" ${litter?.species !== "chat" ? "selected" : ""}>Chien</option><option value="chat" ${litter?.species === "chat" ? "selected" : ""}>Chat</option></select></label>
+    ${field("breed", "Race", { required: true, placeholder: "Choisissez dans la liste ou tapez", list: `breeds-${litter?.species === "chat" ? "chat" : "chien"}` })}
+    ${breedDatalists()}
+    <label>Sexe<select name="sex"><option value="F">Femelle</option><option value="M">Mâle</option></select></label>
     ${field("registrationNumber", "Identification (facultatif)")}
     <button class="button button--primary button--wide">Enregistrer</button></form></div>`;
   if (state.modal === "delete-account") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="delete-account">${head("Supprimer ce compte")}
@@ -514,13 +583,10 @@ function renderPuppyDetail() {
   if (!puppy) return "";
   const weights = state.weights;
   const health = state.health;
-  const photos = state.photos.filter((photo) => photo.puppy_id === puppy.id && photo.blob).map((photo) => {
-    let url = photoUrls.get(photo.id);
-    if (!url) { url = URL.createObjectURL(photo.blob); photoUrls.set(photo.id, url); }
-    return `<figure class="detail-photo"><img src="${url}" alt="${esc(photo.caption || `Photo de ${puppy.name}`)}"><figcaption>${esc(photo.caption || "Petit souvenir")}</figcaption></figure>`;
-  }).join("");
+  const photos = photosOf(puppy.id).map((photo) =>
+    `<button class="detail-photo" data-open-photo="${photo.id}"><img src="${photoUrl(photo)}" alt="${esc(photo.caption || `Photo de ${puppy.name}`)}"><span>${shortDate(photo.taken_at)}</span></button>`).join("");
   return `<div class="modal-backdrop detail-backdrop" data-action="close-detail"><section class="detail-sheet" aria-label="Fiche de ${esc(puppy.name)}">
-    <div class="modal-heading"><div>${collar(puppy.collar_color)}<h2>${esc(puppy.name)}</h2></div><button class="icon-button" data-action="close-detail" aria-label="Fermer">×</button></div>
+    <div class="modal-heading"><div>${avatar(puppy, "big")}<h2>${esc(puppy.name)}</h2></div><button class="icon-button" data-action="close-detail" aria-label="Fermer">×</button></div>
     <p class="muted">${currentAnimalWord(true)} · ${puppy.sex === "M" ? "Mâle" : "Femelle"} · ${puppy.status}</p>
     <div class="detail-metrics"><span><small>Poids naissance</small><strong>${puppy.birth_weight_g} g</strong></span><span><small>Dernier poids</small><strong>${weights[0]?.weight_g ?? "—"} g</strong></span></div>
     <section class="detail-block"><h3>Courbe de croissance</h3>${weightSvg(weights)}</section>
@@ -528,24 +594,48 @@ function renderPuppyDetail() {
       ${weights.slice(0, 5).map((weight, index) => `<div class="history-row"><span>${shortDate(weight.recorded_at, { weekday: "short", day: "numeric", month: "short" })}</span><strong>${weight.weight_g} g ${index < weights.length - 1 ? `<small>${weight.weight_g - weights[index + 1].weight_g >= 0 ? "+" : ""}${weight.weight_g - weights[index + 1].weight_g} g</small>` : ""}</strong></div>`).join("") || `<p class="empty-inline">Aucune pesée.</p>`}
     </section>
     <section class="detail-block"><div class="section-title-row"><h3>Carnet de santé</h3><button class="button button--soft button--small" data-action="add-health">＋ Soin</button></div>
-      ${health.slice(0, 6).map((event) => `<div class="history-row"><span>${esc(event.title)}<small>${eventLabels[event.event_type] ?? "Soin"}</small></span><strong>${shortDate(event.event_date)}</strong></div>`).join("") || `<p class="empty-inline">Pas encore d’événement.</p>`}
+      ${health.slice(0, 8).map((event) => `<div class="history-row"><span>${esc(event.title)}<small>${esc(eventLabels[event.event_type] ?? "Soin")}${event.notes ? ` · ${esc(event.notes)}` : ""}</small></span><strong>${shortDate(event.event_date)}</strong></div>`).join("") || `<p class="empty-inline">Pas encore d’événement.</p>`}
     </section>
-    <section class="detail-block"><div class="section-title-row"><h3>Photos</h3><label class="button button--soft button--small file-button">＋ Photo<input type="file" accept="image/*" capture="environment" data-photo-upload="${puppy.id}"></label></div>
-      <div class="detail-photo-grid">${photos || `<p class="empty-inline">Aucune photo pour le moment.</p>`}</div>
+    <section class="detail-block"><h3>Photos</h3>
+      <div class="two-fields photo-buttons">
+        <label class="button button--primary button--small file-button">📷 Prendre une photo<input type="file" accept="image/*" capture="environment" data-photo-upload="${puppy.id}"></label>
+        <label class="button button--soft button--small file-button">🖼 Mes photos<input type="file" accept="image/*" multiple data-photo-upload="${puppy.id}"></label>
+      </div>
+      <div class="detail-photo-grid">${photos || `<p class="empty-inline">Aucune photo pour le moment. La plus récente devient la photo de profil de ${esc(puppy.name)}.</p>`}</div>
     </section>
+    <button class="button button--danger-soft button--wide detail-delete" data-action="delete-puppy">Supprimer ${esc(puppy.name)}</button>
   </section></div>`;
 }
 
-// Petite fenêtre « Ajouter un soin », ouverte au-dessus de la fiche détail
+// Visionneuse : photo en grand, avec suppression
+function renderLightbox() {
+  const photo = state.photos.find((item) => item.id === state.lightbox);
+  if (!photo?.blob) return "";
+  const puppy = state.puppies.find((item) => item.id === photo.puppy_id);
+  return `<div class="lightbox" data-action="close-lightbox"><figure>
+    <img src="${photoUrl(photo)}" alt="${esc(photo.caption || `Photo de ${puppy?.name ?? ""}`)}">
+    <figcaption>${esc(puppy?.name ?? "")} · ${shortDate(photo.taken_at, { day: "numeric", month: "long", year: "numeric" })}</figcaption>
+    <div class="two-fields"><button class="button button--soft" data-action="close-lightbox">Fermer</button><button class="button button--danger" data-delete-photo="${photo.id}">Supprimer</button></div>
+  </figure></div>`;
+}
+
+// Petite fenêtre « Ajouter un soin », ouverte au-dessus de la fiche détail.
+// Le type choisit la liste de produits suggérés (voir catalog.js) ; le produit peut aussi être tapé librement.
 function renderHealthForm() {
-  const puppy = state.puppies.find((item) => item.id === state.selectedPuppy);
+  const puppy = state.puppies.find((item) => item.id === state.detailId);
   if (!puppy) return;
   state.modal = "health";
+  const species = currentLitter()?.species ?? "chien";
+  const groups = [...new Set(HEALTH_TYPES.map((type) => type.group))];
+  const typeOptions = groups.map((group) => `<optgroup label="${esc(group)}">${HEALTH_TYPES.filter((type) => type.group === group).map((type) => `<option value="${type.key}">${esc(type.label)}</option>`).join("")}</optgroup>`).join("");
   root.insertAdjacentHTML("beforeend", `<div class="modal-backdrop nested-modal"><form class="modal-card" data-form="health">
     <div class="modal-heading"><h2>Ajouter un soin</h2><button class="icon-button" data-action="close-health" aria-label="Fermer">×</button></div>
-    <label>Type<select name="eventType">${Object.entries(eventLabels).map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label>
-    ${field("title", "Titre", { required: true, placeholder: "Ex. Première dose de vermifuge" })}
+    <label>Type<select name="eventType">${typeOptions}</select></label>
+    <label>Produit ou intitulé<input name="title" list="health-products" required maxlength="150" placeholder="Choisissez dans la liste ou tapez" autocomplete="off"></label>
+    <datalist id="health-products">${healthProducts(HEALTH_TYPES[0].key, species).map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist>
     ${field("eventDate", "Date", { type: "date", value: todayString(), required: true })}
+    <label>Notes (dose, lot, vétérinaire…)<input name="notes" maxlength="300" placeholder="Facultatif" autocomplete="off"></label>
+    <label>Prochain rappel<input name="nextDate" type="date" min="${todayString()}"><small class="field-hint">Facultatif : ajoute automatiquement un rappel dans l’onglet Portée (ex. rappel de vaccin).</small></label>
     <button class="button button--primary button--wide">Enregistrer le soin</button></form></div>`);
 }
 
@@ -565,7 +655,20 @@ root.addEventListener("click", async (event) => {
   if (target.dataset.pickAccount) { state.accessAccountId = target.dataset.pickAccount; renderAccess(); return; }
   if (target.dataset.tab) { state.tab = target.dataset.tab; state.detailId = null; await render(); return; }
   if (target.dataset.section) { state.section = target.dataset.section; await render(); return; }
-  if (target.dataset.modal) { state.modal = target.dataset.modal; await render(); return; }
+  if (target.dataset.modal) {
+    // Ajouter un animal, un rappel ou une écriture financière suppose qu'une portée existe
+    if (["puppy", "reminder", "finance"].includes(target.dataset.modal) && !currentLitter()) {
+      toastError(new Error("Créez d’abord une portée."));
+      return;
+    }
+    state.modal = target.dataset.modal; await render(); return;
+  }
+  if (target.dataset.openPhoto) { state.lightbox = target.dataset.openPhoto; await render(); return; }
+  if (target.dataset.deletePhoto) {
+    if (!confirm("Supprimer cette photo définitivement ?")) return;
+    try { await deletePhoto(target.dataset.deletePhoto); state.lightbox = null; await render(); } catch (error) { toastError(error); }
+    return;
+  }
   if (target.dataset.puppy) {
     state.selectedPuppy = target.dataset.puppy;
     state.detailId = target.dataset.puppy;
@@ -597,6 +700,21 @@ root.addEventListener("click", async (event) => {
   else if (action === "close-modal") { state.modal = ""; await render(); }
   else if (action === "close-backdrop" && event.target === target) { state.modal = ""; await render(); }
   else if (action === "close-detail" && (target === event.target || target.matches("button"))) { state.detailId = null; await render(); }
+  else if (action === "close-lightbox" && (target === event.target || target.matches("button"))) { state.lightbox = null; await render(); }
+  else if (action === "delete-puppy") {
+    const puppy = state.puppies.find((item) => item.id === state.detailId);
+    if (!puppy || !confirm(`Supprimer ${puppy.name} ? Ses pesées, soins, photos et rappels seront effacés. Cette action est irréversible.`)) return;
+    try { await deletePuppy(puppy.id); state.detailId = null; state.selectedPuppy = null; await render(); } catch (error) { toastError(error); }
+  } else if (action === "delete-litter") {
+    const litter = currentLitter();
+    if (!litter) return;
+    const count = state.puppies.length;
+    const message = isDemoLitter(litter)
+      ? `Supprimer la portée d’exemple « ${litter.name} » et ses ${count} animaux ?`
+      : `Supprimer « ${litter.name} » et ses ${count} animaux ? Pesées, soins, photos, rappels et écritures financières de cette portée seront effacés. Cette action est irréversible.`;
+    if (!confirm(message)) return;
+    try { await deleteLitter(litter.id); state.litterId = null; state.detailId = null; state.selectedPuppy = null; await render(); } catch (error) { toastError(error); }
+  }
   else if (action === "add-health") renderHealthForm();
   else if (action === "close-health") { root.querySelector(".nested-modal")?.remove(); state.modal = ""; }
   else if (action === "switch-weigh") { state.tab = "weigh"; state.detailId = null; await render(); }
@@ -648,14 +766,33 @@ root.addEventListener("change", async (event) => {
       const statusSelect = root.querySelector(`[data-placement-status="${CSS.escape(puppy.id)}"]`);
       await setPuppyPlacement(puppy.id, statusSelect.value, target.value || null);
       await render();
+    } else if (target.matches("[data-gallery-target]")) {
+      state.selectedPuppy = target.value;
+    } else if (target.matches('select[name="species"]')) {
+      // Espèce changée : la liste de suggestions de races passe aux chiens ou aux chats
+      const breed = target.closest("form")?.querySelector('input[name="breed"]');
+      if (breed) breed.setAttribute("list", `breeds-${target.value}`);
+    } else if (target.matches('select[name="eventType"]')) {
+      // Type de soin changé : la liste de produits suggérés est remplacée
+      const list = root.querySelector("#health-products");
+      const species = currentLitter()?.species ?? "chien";
+      if (list) list.innerHTML = healthProducts(target.value, species).map((name) => `<option value="${esc(name)}"></option>`).join("");
+    } else if (target.matches('input[type="file"][name="photo"]')) {
+      // Formulaire d'animal : on affiche le nom de la photo choisie
+      const label = target.closest("label")?.querySelector(".file-label");
+      if (label) label.textContent = target.files?.[0] ? `✓ ${target.files[0].name}` : "📷 Ajouter une photo (facultatif)";
     } else if (target.matches("[data-photo-upload]")) {
-      const file = target.files?.[0];
-      if (!file || !file.type.startsWith("image/")) throw new Error("Choisissez un fichier image.");
-      const blob = await compressPhoto(file);
-      await addPhoto({ puppyId: target.dataset.photoUpload, blob, caption: file.name });
-      await refreshData();
-      state.weights = await listWeights(state.detailId);
-      state.health = await listHealthEvents(state.detailId);
+      // Une ou plusieurs photos (appareil photo ou galerie) pour un animal : réduites puis enregistrées
+      const puppyId = target.dataset.photoUpload === "gallery"
+        ? root.querySelector("[data-gallery-target]")?.value
+        : target.dataset.photoUpload;
+      const files = [...(target.files ?? [])];
+      if (!puppyId || !files.length) return;
+      if (files.some((file) => !file.type.startsWith("image/"))) throw new Error("Choisissez uniquement des fichiers image.");
+      for (const file of files) {
+        await addPhoto({ puppyId, blob: await compressPhoto(file), caption: "" });
+      }
+      state.selectedPuppy = puppyId;
       await render();
     } else if (target.matches("[data-backup-import]")) {
       const file = target.files?.[0];
@@ -709,9 +846,14 @@ root.addEventListener("submit", async (event) => {
       state.litterId = litter.id; state.modal = "";
     } else if (kind === "puppy") {
       const puppy = await createPuppy({
-        litterId: currentLitter().id, name: data.name, collarColor: data.collarColor,
+        litterId: requireLitter().id, name: data.name, collarColor: data.collarColor,
         sex: data.sex, birthWeightG: Number(data.birthWeightG),
       });
+      // Photo facultative choisie dans le formulaire
+      if (data.photo instanceof File && data.photo.size > 0) {
+        if (!data.photo.type.startsWith("image/")) throw new Error("Choisissez un fichier image pour la photo.");
+        await addPhoto({ puppyId: puppy.id, blob: await compressPhoto(data.photo), caption: "" });
+      }
       state.selectedPuppy = puppy.id; state.modal = "";
     } else if (kind === "weigh") {
       const currentIndex = state.puppies.findIndex((puppy) => puppy.id === state.selectedPuppy);
@@ -720,9 +862,13 @@ root.addEventListener("submit", async (event) => {
       const next = state.puppies[(currentIndex + 1) % state.puppies.length] ?? selected;
       state.selectedPuppy = next.id;
     } else if (kind === "reminder") {
+      // Sans précision tapée, le titre est le type choisi (ex. « Rendez-vous vétérinaire »)
+      const typeLabel = REMINDER_LABELS[data.reminderType] ?? "Rappel";
+      const puppyName = state.puppies.find((item) => item.id === data.puppyId)?.name;
+      const title = data.title.trim() || (puppyName ? `${typeLabel} · ${puppyName}` : typeLabel);
       await addReminder({
-        litterId: currentLitter().id, title: data.title, reminderDate: data.reminderDate,
-        puppyId: data.puppyId || null,
+        litterId: requireLitter().id, title, reminderDate: data.reminderDate,
+        type: data.reminderType, time: data.reminderTime, puppyId: data.puppyId || null,
       });
       state.modal = "";
     } else if (kind === "client") {
@@ -741,15 +887,23 @@ root.addEventListener("submit", async (event) => {
       const amountCents = Math.round(Number(data.amount.replace(",", ".")) * 100);
       if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new Error("Montant invalide.");
       await addFinance({
-        litterId: currentLitter().id, entryType: data.entryType, category: data.category,
+        litterId: requireLitter().id, entryType: data.entryType, category: data.category,
         amountCents, entryDate: data.entryDate,
       });
       state.modal = "";
     } else if (kind === "health") {
       await addHealthEvent({
         puppyId: state.detailId, eventType: data.eventType, title: data.title,
-        eventDate: data.eventDate, notes: "",
+        eventDate: data.eventDate, notes: data.notes,
       });
+      // « Prochain rappel » renseigné : on crée aussi le rappel correspondant (visible dans l'onglet Portée)
+      if (data.nextDate) {
+        await addReminder({
+          litterId: requireLitter().id, puppyId: state.detailId,
+          title: `${HEALTH_LABELS[data.eventType] ?? "Soin"} : ${data.title}`,
+          reminderDate: data.nextDate, type: REMINDER_FOR_HEALTH[data.eventType] ?? "autre",
+        });
+      }
       state.health = await listHealthEvents(state.detailId);
       root.querySelector(".nested-modal")?.remove();
       state.modal = "";

@@ -7,9 +7,13 @@ LitterLog est une PWA mobile-first écrite en HTML, CSS et JavaScript natifs. El
 - Plusieurs comptes sur le même téléphone, chacun avec sa propre base de données (données séparées), mot de passe haché sur l’appareil.
 - Connexion par clé d’accès (Face ID, empreinte ou code du téléphone, via WebAuthn) à activer dans Gestion > Compte ; le mot de passe reste utilisable.
 - Suppression d’un compte avec toutes ses données.
-- Portées et chiots/chatons, pesées rapides, courbe de croissance, soins et galerie photo.
+- Plus de 290 races de chiens et près de 70 races de chats proposées en saisie rapide (champ libre aussi accepté, ex. croisés).
+- Portées et chiots/chatons, pesées rapides, courbe de croissance, galerie photo (appareil photo ou galerie du téléphone, plusieurs photos à la fois, photo de profil, visionneuse). Un carnet démarre vide : aucun animal d’exemple.
+- Carnet de santé complet : vaccins (chien et chat), vermifuges, anti-puces/tiques, médicaments, rendez-vous vétérinaires, dépistages, chirurgies, développement (yeux, sevrage…), papiers. Les produits sont suggérés par type, avec notes (dose, lot, vétérinaire) et « prochain rappel » qui crée automatiquement l’échéance.
+- Rappels et rendez-vous typés (vétérinaire, vaccin, vermifuge, visite d’un futur propriétaire…) avec date et heure.
+- Suppression d’un animal, d’une portée (avec toutes leurs données) ou d’une photo.
 - Clients, placements, reproducteurs, saillies, recettes et dépenses.
-- Rappels visibles dans l’application, sauvegarde/restauration JSON incluant les photos.
+- Rappels affichés dans l’application, sauvegarde/restauration JSON incluant les photos.
 - Fiche propriétaire imprimable ou enregistrable en PDF depuis le menu d’impression du téléphone ou du navigateur.
 
 Les comptes et leurs données ne sont ni hébergés ni synchronisés : ils n’existent que sur le téléphone où ils ont été créés. Il n’y a donc pas de « mot de passe oublié » possible, et la connexion est un verrou d’accès à l’application, pas un chiffrement des données. Les clés d’accès demandent HTTPS et un téléphone avec verrouillage d’écran. Les rappels sont affichés dans l’application ; ils ne déclenchent pas de notification système.
@@ -52,6 +56,7 @@ public/icons/litterlog.svg Icône de l’application
 src/js/app.js              Écrans, formulaires et navigation
 src/js/db.js               Données d’un compte (IndexedDB) et sauvegardes
 src/js/accounts.js         Comptes, mots de passe et clés d’accès
+src/js/catalog.js          Races, types de soins, produits et types de rappels
 src/css/style.css          Styles mobile-first et impression
 ```
 
