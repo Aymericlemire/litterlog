@@ -198,6 +198,21 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .access-card label small { display: block; margin-top: 5px; color: #859087; font-size: 10px; font-weight: 500; }
 .privacy-note { margin: 14px 0 0; border-top: 1px solid #edf0ea; padding-top: 12px; color: #808b82; font-size: 10px; line-height: 1.5; text-align: center; }
 .privacy-note strong { color: #44634a; }
+.access-card form { margin: 0; }
+.access-card form .button { margin-top: 16px; }
+.account-list { display: flex; flex-direction: column; gap: 7px; margin: 0 0 12px; }
+.account-chip { display: flex; width: 100%; min-height: 58px; align-items: center; gap: 10px; border: 1px solid #dfe4dc; border-radius: 15px; background: #fff; padding: 8px 11px; color: #34443a; text-align: left; }
+.account-chip.selected { border-color: #7fa386; background: #edf3ed; box-shadow: 0 0 0 2px rgb(118 154 125 / 25%); }
+.avatar { display: grid; width: 38px; height: 38px; flex: 0 0 auto; place-items: center; border-radius: 50%; background: var(--green); color: #fff; font-size: 15px; font-weight: 800; }
+.chip-text { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
+.chip-text strong, .chip-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-text strong { font-size: 13px; }
+.chip-text small { color: #849087; font-size: 10px; }
+.divider { display: flex; align-items: center; gap: 9px; margin: 12px 0 0; color: #9aa59c; font-size: 10px; }
+.divider::before, .divider::after { height: 1px; flex: 1; background: #e6ebe4; content: ""; }
+.link-button { display: block; width: 100%; min-height: 44px; margin-top: 8px; border: 0; background: transparent; color: #4a6b52; font-size: 12px; font-weight: 700; }
+.button--danger { background: #b4412f; color: #fff; }
+.button--danger-soft { border: 1px solid #efd3cb; background: #fff3ef; color: #a34635; }
 
 /* ===== Grand écran (tablette/ordinateur) : l'app s'affiche comme un téléphone centré ===== */
 @media (min-width: 700px) {

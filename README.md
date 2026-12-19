@@ -4,13 +4,15 @@ LitterLog est une PWA mobile-first écrite en HTML, CSS et JavaScript natifs. El
 
 ## Fonctions
 
-- Comptes locaux avec mot de passe haché sur l’appareil.
+- Plusieurs comptes sur le même téléphone, chacun avec sa propre base de données (données séparées), mot de passe haché sur l’appareil.
+- Connexion par clé d’accès (Face ID, empreinte ou code du téléphone, via WebAuthn) à activer dans Gestion > Compte ; le mot de passe reste utilisable.
+- Suppression d’un compte avec toutes ses données.
 - Portées et chiots/chatons, pesées rapides, courbe de croissance, soins et galerie photo.
 - Clients, placements, reproducteurs, saillies, recettes et dépenses.
 - Rappels visibles dans l’application, sauvegarde/restauration JSON incluant les photos.
 - Fiche propriétaire imprimable ou enregistrable en PDF depuis le menu d’impression du téléphone ou du navigateur.
 
-Les comptes et leurs données ne sont ni hébergés ni synchronisés. Chaque éleveur utilise son propre appareil. Les rappels sont affichés dans l’application ; ils ne déclenchent pas de notification système.
+Les comptes et leurs données ne sont ni hébergés ni synchronisés : ils n’existent que sur le téléphone où ils ont été créés. Il n’y a donc pas de « mot de passe oublié » possible, et la connexion est un verrou d’accès à l’application, pas un chiffrement des données. Les clés d’accès demandent HTTPS et un téléphone avec verrouillage d’écran. Les rappels sont affichés dans l’application ; ils ne déclenchent pas de notification système.
 
 ## Développer et construire
 
@@ -48,7 +50,8 @@ public/manifest.webmanifest Métadonnées d’installation
 public/sw.js               Cache hors ligne
 public/icons/litterlog.svg Icône de l’application
 src/js/app.js              Écrans, formulaires et navigation
-src/js/db.js               IndexedDB, données métier et sauvegardes
+src/js/db.js               Données d’un compte (IndexedDB) et sauvegardes
+src/js/accounts.js         Comptes, mots de passe et clés d’accès
 src/css/style.css          Styles mobile-first et impression
 ```
 

@@ -6,18 +6,23 @@
  *   2. render*()    : chaque fonction construit le HTML d'un écran (portée, pesée, photos, gestion, partage).
  *   3. Écouteurs    : 3 écouteurs sur #root (click, change, submit) gèrent TOUS les boutons et formulaires
  *                     grâce aux attributs data-* (ex. data-tab, data-modal, data-form).
- *   4. Les données viennent de db.js (stockées sur le téléphone, jamais envoyées sur internet).
+ *   4. Les données viennent de db.js (base propre au compte connecté) et les comptes de accounts.js
+ *      (mots de passe, clés d'accès). Tout est stocké sur le téléphone, jamais envoyé sur internet.
  *
  * Principe : quand une donnée change → on l'enregistre via db.js → on rappelle render() → l'écran se redessine.
  */
-// Fonctions d'accès aux données (définies dans db.js)
+// Comptes du téléphone : création, mot de passe, clé d'accès (Face ID / empreinte)
+import {
+  checkPassword, createAccount, listAccounts, loginWithPasskey, migrateLegacyAccount,
+  passkeysAvailable, registerPasskey, removeAccountRecord, removePasskey,
+} from "./accounts.js";
+// Fonctions d'accès aux données du compte connecté (définies dans db.js)
 import {
   addBreeder, addClient, addFinance, addHealthEvent, addMating, addPhoto, addReminder,
-  completeReminder, createBackup, createLitter, createLocalAccount, createPuppy, hasLocalAccount,
+  closeDatabase, completeReminder, createBackup, createLitter, createPuppy, deleteDatabase,
   initializeData, listBreeders, listClients, listFinances, listHealthEvents, listLitters,
-  listMatings, listPhotos, listPuppies, listReminders, listWeights, loginLocalAccount,
-  quickWeigh, setPuppyPlacement,
-  restoreBackup,
+  listMatings, listPhotos, listPuppies, listReminders, listWeights,
+  quickWeigh, restoreBackup, setPuppyPlacement, useDatabase,
 } from "./db.js";
 // Vite intègre automatiquement ce fichier de styles au build
 import "../css/style.css";
@@ -39,8 +44,10 @@ const eventLabels = {
 const tabLabels = { litter: "Portée", weigh: "Pesée", photos: "Photos", manage: "Gestion", share: "Partager" };
 // Mémoire de l'application. selectedPuppy = animal choisi (pesée/partage) ;
 // detailId = animal dont la fiche détaillée est ouverte (null = fiche fermée).
+// account = compte connecté ; accounts = tous les comptes du téléphone (écran de connexion).
 const state = {
-  account: null, hasAccount: false, tab: "litter", section: "clients",
+  account: null, accounts: [], accessMode: "login", accessAccountId: null, passkeysOk: false,
+  tab: "litter", section: "clients",
   litterId: null, litters: [], puppies: [], weights: [], health: [],
   reminders: [], clients: [], breeders: [], matings: [], finances: [], photos: [],
   selectedPuppy: null, detailId: null, modal: "", error: "", busy: false, installPrompt: null,
@@ -106,38 +113,105 @@ async function refreshData() {
   state.photos = await listPhotos();
 }
 
-// Démarrage : prépare la base (données de démonstration au 1er lancement) puis affiche la connexion
+// Démarrage : reprend l'ancien compte unique s'il existe, vérifie si les clés d'accès sont
+// utilisables sur cet appareil, puis affiche l'écran d'accès
 async function openAccess() {
   try {
-    await initializeData();
-    state.hasAccount = await hasLocalAccount();
-    renderAccess();
+    await migrateLegacyAccount();
+    state.passkeysOk = await passkeysAvailable();
+    await showAccess();
   } catch (error) {
     root.innerHTML = `<main class="loading-screen"><div class="error-card">${esc(error.message)}</div></main>`;
   }
 }
 
-// Écran de connexion (compte déjà créé) ou de création de compte (premier lancement)
+// Relit la liste des comptes du téléphone puis affiche l'écran d'accès
+async function showAccess(error = "") {
+  state.accounts = await listAccounts();
+  if (!state.accounts.some((account) => account.id === state.accessAccountId)) {
+    state.accessAccountId = state.accounts[0]?.id ?? null;
+  }
+  if (!state.accounts.length) state.accessMode = "create";
+  renderAccess(error);
+}
+
+// Ouvre la session d'un compte : branche SA base de données, puis affiche l'application
+async function enterApp(account) {
+  useDatabase(account.dbName);
+  await initializeData();
+  Object.assign(state, {
+    account, tab: "litter", section: "clients", litterId: null,
+    selectedPuppy: null, detailId: null, modal: "", error: "",
+  });
+  await render();
+}
+
+// Ferme la session : débranche la base, efface les données en mémoire, retour à l'écran d'accès
+async function leaveApp() {
+  await closeDatabase();
+  for (const url of photoUrls.values()) URL.revokeObjectURL(url);
+  photoUrls.clear();
+  Object.assign(state, {
+    account: null, litters: [], puppies: [], weights: [], health: [], reminders: [],
+    clients: [], breeders: [], matings: [], finances: [], photos: [],
+    selectedPuppy: null, detailId: null, litterId: null, modal: "", error: "", accessMode: "login",
+  });
+  await showAccess();
+}
+
+// Écran d'accès : choix du compte + mot de passe (ou Face ID / empreinte), ou création d'un compte
 function renderAccess(error = "") {
-  const registration = !state.hasAccount;
+  const creating = state.accessMode === "create" || state.accounts.length === 0;
+  const selected = state.accounts.find((account) => account.id === state.accessAccountId) ?? null;
+  const errorHtml = error ? `<p class="error-text" role="alert">${esc(error)}</p>` : "";
+  let body;
+  if (creating) {
+    const hasOthers = state.accounts.length > 0;
+    body = `
+      <h1>${hasOthers ? "Nouveau compte" : "Créer votre compte"}</h1>
+      <p class="muted">${hasOthers
+        ? "Chaque compte a ses propres données, séparées des autres."
+        : "Créez un accès local pour commencer à gérer votre élevage."}</p>
+      ${errorHtml}
+      <form data-form="access-create">
+        <label>Nom de l’éleveur<input name="name" autocomplete="name" required maxlength="100" autofocus></label>
+        <label>Adresse e-mail<input name="email" type="email" autocomplete="email" required></label>
+        <label>Mot de passe<input name="password" type="password" minlength="8" autocomplete="new-password" required>
+          <small>8 caractères minimum. Votre mot de passe reste sur cet appareil.</small></label>
+        <button class="button button--primary button--wide" type="submit">Créer mon compte</button>
+      </form>
+      ${hasOthers ? `<button class="link-button" data-action="show-login">← Retour à la connexion</button>` : ""}`;
+  } else {
+    const chips = state.accounts.map((account) => `
+      <button type="button" role="radio" aria-checked="${account.id === selected.id}" class="account-chip ${account.id === selected.id ? "selected" : ""}" data-pick-account="${account.id}">
+        <span class="avatar">${esc(account.name.trim().charAt(0).toUpperCase() || "?")}</span>
+        <span class="chip-text"><strong>${esc(account.name)}</strong><small>${esc(account.email)}</small></span>
+        ${account.hasPasskey ? '<span title="Clé d’accès activée">🔑</span>' : ""}
+      </button>`).join("");
+    const passkeyButton = selected.hasPasskey && state.passkeysOk
+      ? `<button class="button button--soft button--wide" data-action="passkey-login">🔑 Se connecter avec Face ID / empreinte</button><p class="divider"><span>ou avec le mot de passe</span></p>`
+      : "";
+    body = `
+      <h1>Bon retour</h1>
+      <p class="muted">${state.accounts.length > 1 ? "Choisissez votre compte." : "Connectez-vous pour retrouver vos données."}</p>
+      ${errorHtml}
+      <div class="account-list" role="radiogroup" aria-label="Comptes sur cet appareil">${chips}</div>
+      ${passkeyButton}
+      <form data-form="access-login">
+        <input type="hidden" name="accountId" value="${esc(selected.id)}">
+        <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="button button--primary button--wide" type="submit">Se connecter</button>
+      </form>
+      <button class="link-button" data-action="show-create">＋ Ajouter un autre compte</button>`;
+  }
   root.innerHTML = `
     <main class="access-page">
-      <form class="access-card" data-form="access">
+      <div class="access-card">
         <div class="brand-mark brand-mark--large">🐾</div>
         <p class="eyebrow">Votre carnet d’élevage</p>
-        <h1>${registration ? "Créer votre compte" : "Bon retour"}</h1>
-        <p class="muted">${registration
-          ? "Créez un accès local pour commencer à gérer votre élevage."
-          : "Connectez-vous pour retrouver les données de cet appareil."}</p>
-        ${registration ? `<label>Nom de l’éleveur<input name="name" autocomplete="name" required maxlength="100"></label>` : ""}
-        <label>Adresse e-mail<input name="email" type="email" autocomplete="email" required></label>
-        <label>Mot de passe<input name="password" type="password" minlength="8" autocomplete="${registration ? "new-password" : "current-password"}" required>
-          ${registration ? '<small>8 caractères minimum. Votre mot de passe reste sur cet appareil.</small>' : ""}
-        </label>
-        ${error ? `<p class="error-text" role="alert">${esc(error)}</p>` : ""}
-        <button class="button button--primary button--wide" type="submit">${registration ? "Créer mon compte" : "Se connecter"}</button>
-        <p class="privacy-note"><strong>100 % hors ligne.</strong> Le compte et les données ne sont pas synchronisés avec d’autres téléphones.</p>
-      </form>
+        ${body}
+        <p class="privacy-note"><strong>100 % hors ligne.</strong> Les comptes et les données restent sur ce téléphone, sans synchronisation.</p>
+      </div>
     </main>`;
 }
 
@@ -271,7 +345,7 @@ function renderPhotos() {
 // Onglet « Gestion » : clients, reproducteurs, finances et sauvegarde (4 sous-sections)
 function renderManagement() {
   const tabButtons = [
-    ["clients", "Clients"], ["breeding", "Parents"], ["finance", "Finances"], ["backup", "Sauvegarde"],
+    ["clients", "Clients"], ["breeding", "Parents"], ["finance", "Finances"], ["account", "Compte"],
   ].map(([id, label]) => `<button class="management-tab ${state.section === id ? "active" : ""}" data-section="${id}">${label}</button>`).join("");
   let content = "";
   if (state.section === "clients") {
@@ -296,12 +370,26 @@ function renderManagement() {
       <div class="finance-summary"><div><small>Recettes</small><strong>${money(income)}</strong></div><div><small>Dépenses</small><strong>${money(expenses)}</strong></div><div><small>Solde</small><strong class="${income - expenses < 0 ? "negative-text" : "positive-text"}">${money(income - expenses)}</strong></div></div>
       ${rows || `<p class="empty-inline">Aucune écriture financière.</p>`}`;
   } else {
-    content = `<div class="section-title-row"><div><h2>Sauvegarde locale</h2><p>Exportez les données et photos avant de changer de téléphone.</p></div></div>
+    // Section « Compte » : clé d'accès, sauvegarde et suppression du compte
+    const account = state.account;
+    const passkeyBlock = !state.passkeysOk
+      ? `<p class="empty-inline">Les clés d’accès (Face ID, empreinte) ne sont pas disponibles ici : elles demandent un téléphone avec verrouillage d’écran et une connexion HTTPS.</p>`
+      : account.hasPasskey
+        ? `<article class="record-card"><strong>🔑 Clé d’accès activée</strong><span>Connexion avec Face ID, l’empreinte ou le code du téléphone.</span></article>
+           <button class="button button--soft button--wide" data-action="passkey-disable">Désactiver la clé d’accès</button>`
+        : `<button class="button button--soft button--wide" data-action="passkey-enable">🔑 Activer Face ID / empreinte</button>
+           <p class="empty-inline">Le mot de passe reste utilisable. La clé d’accès évite de le retaper à chaque ouverture.</p>`;
+    content = `<div class="section-title-row"><div><h2>Mon compte</h2><p>${esc(account.name)} · ${esc(account.email)}</p></div></div>
+      <h3 class="subheading">Connexion rapide</h3>${passkeyBlock}
+      <h3 class="subheading">Sauvegarde locale</h3>
+      <p class="empty-inline">Exportez vos données et photos avant de changer de téléphone ou de vider le navigateur.</p>
       <button class="button button--primary button--wide" data-action="backup-export">Télécharger la sauvegarde JSON</button>
       <label class="button button--soft button--wide file-button">Restaurer une sauvegarde<input type="file" accept="application/json,.json" data-backup-import></label>
-      <p class="privacy-note">La restauration remplace les données de gestion présentes sur cet appareil, mais conserve votre compte local.</p>`;
+      <p class="privacy-note">La restauration remplace les données de ce compte, mais conserve le compte lui-même.</p>
+      <h3 class="subheading">Zone sensible</h3>
+      <button class="button button--danger-soft button--wide" data-modal="delete-account">Supprimer ce compte et ses données</button>`;
   }
-  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Outils pour l’éleveur</p><h1>Gestion</h1><p>Contacts, reproduction, finances et sécurité des données.</p></header><div class="management-tabs">${tabButtons}</div><div class="management-content">${content}</div></section>`);
+  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Outils pour l’éleveur</p><h1>Gestion</h1><p>Contacts, reproduction, finances et compte.</p></header><div class="management-tabs">${tabButtons}</div><div class="management-content">${content}</div></section>`);
 }
 
 // Carte récapitulative du propriétaire (c'est elle qui est imprimée / enregistrée en PDF)
@@ -378,6 +466,10 @@ function renderModal() {
     <div class="two-fields"><label>Espèce<select name="species"><option value="chien" ${litter?.species === "chien" ? "selected" : ""}>Chien</option><option value="chat" ${litter?.species === "chat" ? "selected" : ""}>Chat</option></select></label><label>Sexe<select name="sex"><option value="F">Femelle</option><option value="M">Mâle</option></select></label></div>
     ${field("registrationNumber", "Identification (facultatif)")}
     <button class="button button--primary button--wide">Enregistrer</button></form></div>`;
+  if (state.modal === "delete-account") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="delete-account">${head("Supprimer ce compte")}
+    <p class="muted">Toutes les données de « ${esc(state.account.name)} » (portées, photos, clients, finances…) seront effacées de ce téléphone. Cette action est irréversible : téléchargez d’abord une sauvegarde si besoin.</p>
+    <label>Mot de passe pour confirmer<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="button button--danger button--wide">Supprimer définitivement</button></form></div>`;
   if (state.modal === "mating") {
     const species = litter?.species;
     const females = state.breeders.filter((animal) => animal.sex === "F" && animal.species === species);
@@ -469,6 +561,8 @@ function toastError(error) {
 root.addEventListener("click", async (event) => {
   const target = event.target.closest("button, [data-modal], [data-puppy], [data-action]");
   if (!target) return;
+  // Écran d'accès : choisir un compte dans la liste
+  if (target.dataset.pickAccount) { state.accessAccountId = target.dataset.pickAccount; renderAccess(); return; }
   if (target.dataset.tab) { state.tab = target.dataset.tab; state.detailId = null; await render(); return; }
   if (target.dataset.section) { state.section = target.dataset.section; await render(); return; }
   if (target.dataset.modal) { state.modal = target.dataset.modal; await render(); return; }
@@ -487,14 +581,25 @@ root.addEventListener("click", async (event) => {
   }
   const action = target.dataset.action;
   if (action === "home") { state.tab = "litter"; state.detailId = null; await render(); }
-  else if (action === "logout") { state.account = null; state.selectedPuppy = null; state.detailId = null; renderAccess(); }
+  else if (action === "logout") { await leaveApp(); }
+  else if (action === "show-create") { state.accessMode = "create"; renderAccess(); }
+  else if (action === "show-login") { state.accessMode = "login"; renderAccess(); }
+  else if (action === "passkey-login") {
+    // Face ID / empreinte : le téléphone signe un défi, accounts.js vérifie la signature
+    try { await enterApp(await loginWithPasskey(state.accessAccountId)); } catch (error) { toastError(error); }
+  } else if (action === "passkey-enable") {
+    try { state.account = await registerPasskey(state.account.id); await render(); } catch (error) { toastError(error); }
+  } else if (action === "passkey-disable") {
+    if (!confirm("Désactiver la connexion par Face ID / empreinte pour ce compte ?")) return;
+    try { state.account = await removePasskey(state.account.id); await render(); } catch (error) { toastError(error); }
+  }
   else if (action === "clear-error") { state.error = ""; await render(); }
   else if (action === "close-modal") { state.modal = ""; await render(); }
   else if (action === "close-backdrop" && event.target === target) { state.modal = ""; await render(); }
-  else if (action === "close-detail" && (target === event.target || target.matches("button")))   { state.detailId = null; await render(); }
+  else if (action === "close-detail" && (target === event.target || target.matches("button"))) { state.detailId = null; await render(); }
   else if (action === "add-health") renderHealthForm();
-    else if (action === "close-health") { root.querySelector(".nested-modal")?.remove(); state.modal = ""; }
-    else if (action === "switch-weigh") { state.tab = "weigh"; state.detailId = null; await render(); }
+  else if (action === "close-health") { root.querySelector(".nested-modal")?.remove(); state.modal = ""; }
+  else if (action === "switch-weigh") { state.tab = "weigh"; state.detailId = null; await render(); }
   else if (action === "print-pdf") {
     document.body.classList.add("printing-owner");
     window.addEventListener("afterprint", () => document.body.classList.remove("printing-owner"), { once: true });
@@ -576,12 +681,26 @@ root.addEventListener("submit", async (event) => {
   const button = form.querySelector('button[type="submit"], button:not([type])');
   if (button) button.disabled = true;
   try {
-    if (kind === "access") {
-      state.account = state.hasAccount
-        ? await loginLocalAccount(data.email, data.password)
-        : await createLocalAccount(data.name, data.email, data.password);
-      state.hasAccount = true;
-      await refreshData();
+    if (kind === "access-login" || kind === "access-create") {
+      // Connexion par mot de passe ou création de compte : on ouvre la session puis on s'arrête là
+      const account = kind === "access-login"
+        ? await checkPassword(data.accountId, data.password)
+        : await createAccount(data.name, data.email, data.password);
+      await enterApp(account);
+      return;
+    } else if (kind === "delete-account") {
+      // Suppression : mot de passe vérifié, base du compte effacée, puis retrait du registre
+      const account = await checkPassword(state.account.id, data.password);
+      await closeDatabase();
+      try {
+        await deleteDatabase(account.dbName);
+      } catch (error) {
+        useDatabase(account.dbName);
+        throw error;
+      }
+      await removeAccountRecord(account.id);
+      await leaveApp();
+      return;
     } else if (kind === "litter") {
       const litter = await createLitter({
         name: data.name, species: data.species, breed: data.breed,
@@ -638,7 +757,7 @@ root.addEventListener("submit", async (event) => {
     await render();
   } catch (error) {
     state.busy = false;
-    if (kind === "access") renderAccess(error.message);
+    if (kind === "access-login" || kind === "access-create") renderAccess(error.message);
     else toastError(error);
   } finally {
     state.busy = false;

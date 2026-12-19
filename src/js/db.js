@@ -1,35 +1,63 @@
 /*
- * db.js — toutes les données de LitterLog.
+ * db.js — les données d'UN compte de LitterLog.
  *
  * Les données sont enregistrées dans IndexedDB : une base intégrée au navigateur du téléphone.
  *  - Elle reste sur l'appareil : rien n'est envoyé sur internet, tout marche hors ligne.
+ *  - Chaque compte possède SA PROPRE base (nom différent) : deux éleveurs sur le même téléphone
+ *    ne voient jamais les données l'un de l'autre. Les comptes eux-mêmes sont gérés dans accounts.js.
  *  - Elle est organisée en "stores" (comme des tables) : portées, animaux, pesées, soins, photos,
- *    clients, reproducteurs, saillies, finances, rappels et le compte local.
+ *    clients, reproducteurs, saillies, finances et rappels.
  *  - Si l'éleveur efface les données du navigateur, tout est perdu : d'où la sauvegarde JSON (createBackup).
  *
  * Ce fichier ne dessine rien : app.js l'appelle pour lire/écrire.
+ * Avant toute lecture/écriture, il faut appeler useDatabase(nom) (fait à la connexion).
  */
-// Nom et version de la base (augmenter la version si on ajoute un store)
-const DB_NAME = "litterlog-offline";
 const DB_VERSION = 1;
-// "Tables" de la base
-const STORE_NAMES = [
-  "account", "litters", "puppies", "weights", "healthEvents", "photos",
+// "Tables" de la base : toutes sont incluses dans les sauvegardes
+const DATA_STORES = [
+  "litters", "puppies", "weights", "healthEvents", "photos",
   "clients", "breeders", "matings", "finances", "reminders",
 ];
-// Tout sauf le compte : ce qui est inclus dans les sauvegardes
-const DATA_STORES = STORE_NAMES.filter((name) => name !== "account");
 
-let databasePromise;
+// Nom de la base du compte connecté et connexion ouverte (réutilisée entre les appels)
+let currentDbName = null;
+let databasePromise = null;
 
-// Ouvre la base (et la crée au premier lancement) ; la connexion est réutilisée ensuite
+// Choisit la base du compte qui vient de se connecter
+export function useDatabase(name) {
+  void closeDatabase();
+  currentDbName = name;
+}
+
+// Ferme la base (déconnexion). Indispensable avant de pouvoir supprimer un compte.
+export async function closeDatabase() {
+  const pending = databasePromise;
+  databasePromise = null;
+  currentDbName = null;
+  if (pending) {
+    try { (await pending).close(); } catch { /* base déjà fermée ou jamais ouverte */ }
+  }
+}
+
+// Supprime définitivement la base d'un compte (suppression de compte)
+export function deleteDatabase(name) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(new Error("Les données du compte n’ont pas pu être supprimées."));
+    request.onblocked = () => reject(new Error("Fermez les autres onglets de LitterLog puis réessayez."));
+  });
+}
+
+// Ouvre la base du compte (et la crée au premier lancement) ; la connexion est réutilisée ensuite
 function openDatabase() {
+  if (!currentDbName) return Promise.reject(new Error("Aucun compte n’est connecté."));
   if (databasePromise) return databasePromise;
   databasePromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    const request = indexedDB.open(currentDbName, DB_VERSION);
     request.onupgradeneeded = () => {
       const database = request.result;
-      for (const name of STORE_NAMES) {
+      for (const name of DATA_STORES) {
         if (!database.objectStoreNames.contains(name)) {
           database.createObjectStore(name, { keyPath: "id" });
         }
@@ -132,54 +160,6 @@ export async function initializeData() {
       });
     }
   }
-}
-
-// --- Compte local --------------------------------------------------------------------------
-// Le mot de passe n'est jamais stocké en clair : on garde seulement son "hash" (PBKDF2 + sel aléatoire).
-// Le compte existe uniquement sur ce téléphone (pas de serveur, pas de récupération de mot de passe).
-export async function hasLocalAccount() {
-  return Boolean(await get("account", "local"));
-}
-
-async function passwordHash(password, salt) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: 310_000, hash: "SHA-256" },
-    key,
-    256,
-  );
-  return Array.from(new Uint8Array(bits), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-function fromHex(value) {
-  return new Uint8Array(value.match(/.{1,2}/g)?.map((part) => Number.parseInt(part, 16)) ?? []);
-}
-
-export async function createLocalAccount(name, email, password) {
-  if (await hasLocalAccount()) throw new Error("Un compte local existe déjà sur cet appareil.");
-  if (!name.trim() || !email.includes("@") || password.length < 8) {
-    throw new Error("Vérifiez votre nom, votre e-mail et le mot de passe (8 caractères minimum).");
-  }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const profile = {
-    id: "local",
-    name: name.trim(),
-    email: email.trim().toLowerCase(),
-    salt: Array.from(salt, (byte) => byte.toString(16).padStart(2, "0")).join(""),
-    password_hash: await passwordHash(password, salt),
-  };
-  await put("account", profile);
-  return { name: profile.name, email: profile.email };
-}
-
-export async function loginLocalAccount(email, password) {
-  const profile = await get("account", "local");
-  if (!profile) throw new Error("Aucun compte local n’a été créé sur cet appareil.");
-  const digest = await passwordHash(password, fromHex(profile.salt));
-  if (email.trim().toLowerCase() !== profile.email || digest !== profile.password_hash) {
-    throw new Error("Adresse e-mail ou mot de passe incorrect.");
-  }
-  return { name: profile.name, email: profile.email };
 }
 
 // --- Portées et animaux --------------------------------------------------------------------
