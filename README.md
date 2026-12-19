@@ -27,7 +27,11 @@ Le dossier `dist/` contient le site statique à publier. Pendant le développeme
 
 ## Installer chez les éleveurs
 
-La PWA doit être publiée sur un hébergement HTTPS. Après avoir déployé le contenu de `dist/` :
+L’application est publiée automatiquement sur GitHub Pages à chaque envoi sur la branche `main` (voir `.github/workflows/deploy.yml`) :
+
+**https://aymericlemire.github.io/litterlog/**
+
+Il suffit d’envoyer ce lien aux éleveurs :
 
 - **Android** : ouvrir le lien avec Chrome, puis choisir « Installer l’application » ou « Ajouter à l’écran d’accueil ».
 - **iPhone/iPad** : ouvrir le lien avec Safari, toucher « Partager », puis « Sur l’écran d’accueil ».
