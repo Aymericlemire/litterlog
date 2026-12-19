@@ -1,0 +1,679 @@
+/*
+ * app.js — l'interface de LitterLog.
+ *
+ * Comment lire ce fichier :
+ *   1. "state"      : la mémoire de l'écran (onglet actif, portée choisie, listes chargées…).
+ *   2. render*()    : chaque fonction construit le HTML d'un écran (portée, pesée, photos, gestion, partage).
+ *   3. Écouteurs    : 3 écouteurs sur #root (click, change, submit) gèrent TOUS les boutons et formulaires
+ *                     grâce aux attributs data-* (ex. data-tab, data-modal, data-form).
+ *   4. Les données viennent de db.js (stockées sur le téléphone, jamais envoyées sur internet).
+ *
+ * Principe : quand une donnée change → on l'enregistre via db.js → on rappelle render() → l'écran se redessine.
+ */
+// Fonctions d'accès aux données (définies dans db.js)
+import {
+  addBreeder, addClient, addFinance, addHealthEvent, addMating, addPhoto, addReminder,
+  completeReminder, createBackup, createLitter, createLocalAccount, createPuppy, hasLocalAccount,
+  initializeData, listBreeders, listClients, listFinances, listHealthEvents, listLitters,
+  listMatings, listPhotos, listPuppies, listReminders, listWeights, loginLocalAccount,
+  quickWeigh, setPuppyPlacement,
+  restoreBackup,
+} from "./db.js";
+// Vite intègre automatiquement ce fichier de styles au build
+import "../css/style.css";
+
+// Zone de la page où l'interface est dessinée
+const root = document.querySelector("#root");
+// Couleurs de collier : clé stockée en base → [nom affiché, couleur]
+const collarColors = {
+  blue: ["Bleu", "#4096d9"], pink: ["Rose", "#e96aa2"], green: ["Vert", "#38a169"],
+  yellow: ["Jaune", "#e0aa20"], orange: ["Orange", "#e77d32"],
+  purple: ["Violet", "#8b68c7"], red: ["Rouge", "#da5b50"],
+};
+// Types d'événements de santé : clé en base → libellé affiché
+const eventLabels = {
+  vermifuge: "Vermifuge", vaccin: "Vaccin", puce: "Identification",
+  yeux_ouverts: "Yeux ouverts", soin: "Soin",
+};
+// Onglets de la barre de navigation du bas
+const tabLabels = { litter: "Portée", weigh: "Pesée", photos: "Photos", manage: "Gestion", share: "Partager" };
+// Mémoire de l'application. selectedPuppy = animal choisi (pesée/partage) ;
+// detailId = animal dont la fiche détaillée est ouverte (null = fiche fermée).
+const state = {
+  account: null, hasAccount: false, tab: "litter", section: "clients",
+  litterId: null, litters: [], puppies: [], weights: [], health: [],
+  reminders: [], clients: [], breeders: [], matings: [], finances: [], photos: [],
+  selectedPuppy: null, detailId: null, modal: "", error: "", busy: false, installPrompt: null,
+};
+// Adresses temporaires des photos (créées à partir des fichiers stockés)
+const photoUrls = new Map();
+
+// Neutralise les caractères spéciaux avant d'insérer du texte saisi dans le HTML (sécurité)
+function esc(value = "") {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[char]);
+}
+
+// Date du jour au format AAAA-MM-JJ (heure locale)
+function todayString() {
+  const date = new Date();
+  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+  return date.toISOString().slice(0, 10);
+}
+
+// Date lisible (ex. « 19 déc. »)
+function shortDate(value, options = { day: "numeric", month: "short" }) {
+  if (!value) return "—";
+  return new Date(`${value.slice(0, 10)}T12:00:00`).toLocaleDateString("fr-FR", options);
+}
+
+// Les montants sont stockés en centimes (évite les erreurs d'arrondi) puis affichés en euros
+function money(cents) {
+  return new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR" }).format(cents / 100);
+}
+
+// Portée actuellement sélectionnée (la première par défaut)
+function currentLitter() {
+  return state.litters.find((litter) => litter.id === state.litterId) ?? state.litters[0] ?? null;
+}
+
+// Renvoie « chiot(s) » ou « chaton(s) » selon l'espèce de la portée
+function currentAnimalWord(singular = false) {
+  const species = currentLitter()?.species;
+  return species === "chat" ? (singular ? "chaton" : "chatons") : (singular ? "chiot" : "chiots");
+}
+
+// Petite pastille ronde de la couleur du collier
+function collar(color) {
+  const [name, hex] = collarColors[color] ?? ["Gris", "#849087"];
+  return `<span class="collar-dot" style="--collar:${hex}" title="Collier ${name}"></span>`;
+}
+
+// Recharge depuis la base locale toutes les listes utiles à l'écran
+async function refreshData() {
+  state.litters = await listLitters();
+  if (!state.litters.some((litter) => litter.id === state.litterId)) {
+    state.litterId = state.litters[0]?.id ?? null;
+  }
+  const litter = currentLitter();
+  state.puppies = litter ? await listPuppies(litter.id) : [];
+  state.reminders = litter ? await listReminders(litter.id) : [];
+  state.clients = await listClients();
+  state.breeders = await listBreeders();
+  state.matings = await listMatings();
+  state.finances = litter ? await listFinances(litter.id) : [];
+  state.photos = await listPhotos();
+}
+
+// Démarrage : prépare la base (données de démonstration au 1er lancement) puis affiche la connexion
+async function openAccess() {
+  try {
+    await initializeData();
+    state.hasAccount = await hasLocalAccount();
+    renderAccess();
+  } catch (error) {
+    root.innerHTML = `<main class="loading-screen"><div class="error-card">${esc(error.message)}</div></main>`;
+  }
+}
+
+// Écran de connexion (compte déjà créé) ou de création de compte (premier lancement)
+function renderAccess(error = "") {
+  const registration = !state.hasAccount;
+  root.innerHTML = `
+    <main class="access-page">
+      <form class="access-card" data-form="access">
+        <div class="brand-mark brand-mark--large">🐾</div>
+        <p class="eyebrow">Votre carnet d’élevage</p>
+        <h1>${registration ? "Créer votre compte" : "Bon retour"}</h1>
+        <p class="muted">${registration
+          ? "Créez un accès local pour commencer à gérer votre élevage."
+          : "Connectez-vous pour retrouver les données de cet appareil."}</p>
+        ${registration ? `<label>Nom de l’éleveur<input name="name" autocomplete="name" required maxlength="100"></label>` : ""}
+        <label>Adresse e-mail<input name="email" type="email" autocomplete="email" required></label>
+        <label>Mot de passe<input name="password" type="password" minlength="8" autocomplete="${registration ? "new-password" : "current-password"}" required>
+          ${registration ? '<small>8 caractères minimum. Votre mot de passe reste sur cet appareil.</small>' : ""}
+        </label>
+        ${error ? `<p class="error-text" role="alert">${esc(error)}</p>` : ""}
+        <button class="button button--primary button--wide" type="submit">${registration ? "Créer mon compte" : "Se connecter"}</button>
+        <p class="privacy-note"><strong>100 % hors ligne.</strong> Le compte et les données ne sont pas synchronisés avec d’autres téléphones.</p>
+      </form>
+    </main>`;
+}
+
+// Cadre commun à tous les écrans : en-tête, contenu, barre de navigation, fenêtres ouvertes
+function shell(content) {
+  const litter = currentLitter();
+  root.innerHTML = `
+    <div class="app-frame">
+      <header class="app-header">
+        <button class="brand" data-action="home" aria-label="Retour à la portée"><span class="brand-mark">🐾</span><span>Litter<span>Log</span></span></button>
+        <div class="header-right">
+          <span class="offline-pill">● Hors ligne</span>
+          <button class="icon-button" data-action="install-app" aria-label="Installer LitterLog" title="Installer l’application">↓</button>
+          <button class="icon-button" data-action="logout" aria-label="Se déconnecter" title="Se déconnecter">↪</button>
+        </div>
+      </header>
+      <main class="app-main">
+        ${state.error ? `<div class="error-banner" role="alert">${esc(state.error)}<button data-action="clear-error" aria-label="Fermer">×</button></div>` : ""}
+        ${content}
+      </main>
+      <nav class="bottom-nav" aria-label="Navigation principale">
+        ${Object.entries(tabLabels).map(([id, label]) => `
+          <button data-tab="${id}" class="${state.tab === id ? "active" : ""}" aria-current="${state.tab === id ? "page" : "false"}">
+            <span class="nav-icon">${{ litter: "🐾", weigh: "⚖", photos: "▧", manage: "▦", share: "↗" }[id]}</span><span>${label}</span>
+          </button>`).join("")}
+      </nav>
+      ${state.modal ? renderModal() : ""}
+      ${state.detailId ? renderPuppyDetail() : ""}
+    </div>`;
+}
+
+// Âge de la portée en jours
+function daysOld(date) {
+  return Math.max(0, Math.floor((Date.now() - new Date(`${date}T00:00:00`).getTime()) / 86_400_000));
+}
+
+// Onglet « Portée » : alertes (pas pesé depuis 24 h ou gain < 5 g), rappels, liste des animaux
+async function renderDashboard() {
+  const litter = currentLitter();
+  if (!litter) return shell(`<div class="empty-card"><h1>Bienvenue dans LitterLog</h1><p>Créez votre premier carnet de portée.</p><button class="button button--primary" data-modal="litter">Créer une portée</button></div>`);
+  const litters = state.litters;
+  const puppiesWithWeights = await Promise.all(state.puppies.map(async (puppy) => ({
+    puppy, weights: await listWeights(puppy.id),
+  })));
+  const alerts = puppiesWithWeights.filter(({ weights }) => {
+    const last = weights[0];
+    if (!last) return true;
+    return Date.now() - new Date(last.recorded_at).getTime() > 86_400_000
+      || (weights[1] && last.weight_g - weights[1].weight_g < 5);
+  });
+  const reminderRows = state.reminders.slice(0, 4).map((reminder) => {
+    const delta = Math.round((new Date(`${reminder.reminder_date}T12:00:00`) - new Date(`${todayString()}T12:00:00`)) / 86_400_000);
+    const when = delta < 0 ? `En retard de ${Math.abs(delta)} j` : delta === 0 ? "Aujourd’hui" : delta === 1 ? "Demain" : `Dans ${delta} jours`;
+    const puppy = state.puppies.find((item) => item.id === reminder.puppy_id);
+    return `<li><span class="reminder-check">◷</span><div class="grow"><strong>${esc(reminder.title)}</strong><small>${when} · ${shortDate(reminder.reminder_date)}${puppy ? ` · ${esc(puppy.name)}` : ""}</small></div><button class="icon-button small" data-complete-reminder="${reminder.id}" aria-label="Terminer le rappel">✓</button></li>`;
+  }).join("");
+
+  const cards = puppiesWithWeights.map(({ puppy, weights }) => {
+    const latest = weights[0]?.weight_g ?? null;
+    const previous = weights[1]?.weight_g ?? null;
+    const change = latest !== null && previous !== null ? latest - previous : null;
+    const percent = change !== null && previous ? (change / previous) * 100 : null;
+    const variation = change === null
+      ? `<span class="variation neutral">À peser</span>`
+      : `<span class="variation ${change >= 0 ? "positive" : "negative"}">${change >= 0 ? "+" : ""}${change} g · ${percent.toFixed(1)}%</span>`;
+    return `<button class="puppy-row" data-puppy="${puppy.id}">
+      ${collar(puppy.collar_color)}
+      <span class="puppy-name"><strong>${esc(puppy.name)}</strong><small>${puppy.sex === "M" ? "Mâle" : "Femelle"} · né à ${puppy.birth_weight_g} g</small></span>
+      <span class="puppy-stats"><strong>${latest ?? "—"} <small>g</small></strong>${variation}</span><span class="chevron">›</span>
+    </button>`;
+  }).join("");
+
+  const animal = currentAnimalWord();
+  const content = `
+    <section class="screen-stack">
+      <header class="dashboard-title">
+        <div><p class="eyebrow">Votre élevage</p><h1>${esc(litter.name)}</h1></div>
+        <button class="icon-button plus-button" data-modal="litter" aria-label="Créer une portée">＋</button>
+      </header>
+      <div class="litter-switch">
+        <select data-change-litter aria-label="Choisir une portée">${litters.map((item) => `<option value="${item.id}" ${item.id === litter.id ? "selected" : ""}>${esc(item.name)}</option>`).join("")}</select>
+        <span class="species-chip">${esc(litter.breed)}</span><span class="species-chip">J+${daysOld(litter.birth_date)}</span>
+      </div>
+      ${alerts.length ? `<div class="alert-card" role="status"><strong>À surveiller · ${alerts.length}</strong><p>${alerts.map(({ puppy, weights }) => {
+        const change = weights[0] && weights[1] ? weights[0].weight_g - weights[1].weight_g : null;
+        return `${collarColors[puppy.collar_color]?.[0] ?? "Collier"} · ${esc(puppy.name)} : ${change === null ? "à peser" : `+${change} g depuis la dernière pesée`}`;
+      }).join(" · ")}</p></div>` : ""}
+      <section class="reminder-card">
+        <div class="section-title-row"><div><h2>Rappels</h2><p>Soins et rendez-vous à venir</p></div><button class="icon-button" data-modal="reminder" aria-label="Ajouter un rappel">＋</button></div>
+        ${reminderRows ? `<ul class="reminder-list">${reminderRows}</ul>` : `<p class="empty-inline">Aucun rappel en attente.</p>`}
+      </section>
+      <div class="section-title-row puppy-list-heading"><div><h2>Les ${animal} <span class="count">(${state.puppies.length})</span></h2><p>Leur croissance, jour après jour.</p></div><div class="button-group"><button class="icon-button" data-modal="puppy" aria-label="Ajouter un ${currentAnimalWord(true)}">＋</button></div></div>
+      <div class="puppy-list">${cards || `<div class="empty-card"><p>Aucun ${currentAnimalWord(true)} dans cette portée.</p><button class="button button--soft" data-modal="puppy">Ajouter le premier</button></div>`}</div>
+    </section>`;
+  shell(content);
+}
+
+// Onglet « Pesée » : on choisit un collier, on saisit le poids, puis on passe à l'animal suivant
+function renderWeigh() {
+  if (!state.puppies.length) return shell(`<section class="screen-stack"><h1>Pesée rapide</h1><div class="empty-card">Ajoutez un animal avant de commencer.</div></section>`);
+  const selected = state.puppies.find((puppy) => puppy.id === state.selectedPuppy) ?? state.puppies[0];
+  state.selectedPuppy = selected.id;
+  const pills = state.puppies.map((puppy) => `<button class="animal-pill ${selected.id === puppy.id ? "selected" : ""}" data-select-puppy="${puppy.id}">${collar(puppy.collar_color)}<span>${esc(puppy.name)}</span></button>`).join("");
+  shell(`<section class="screen-stack">
+    <header class="screen-heading"><p class="eyebrow">Le rituel du jour</p><h1>Pesée rapide</h1><p>Une petite pesée, un grand suivi.</p></header>
+    <div class="pill-strip">${pills}</div>
+    <form class="weigh-card" data-form="weigh">
+      <p class="muted light">${currentAnimalWord(true)} sélectionné</p><h2>${esc(selected.name)}</h2>
+      <label>Poids du jour (grammes)<input name="weight" type="number" inputmode="numeric" min="1" step="1" required placeholder="${selected.birth_weight_g}"></label>
+      <p class="muted light">Dernière mesure : ${selected.latest_weight_g ?? selected.birth_weight_g} g</p>
+      <button class="button button--mint button--wide" type="submit">${state.busy ? "Enregistrement…" : `Enregistrer et passer au ${currentAnimalWord(true)} suivant`} ›</button>
+    </form>
+    <button class="button button--soft button--wide" data-puppy="${selected.id}">Ouvrir la fiche de ${esc(selected.name)}</button>
+  </section>`);
+}
+
+// Onglet « Photos » : galerie de toutes les photos de la portée
+function renderPhotos() {
+  const photos = state.photos.map((photo) => {
+    const puppy = state.puppies.find((item) => item.id === photo.puppy_id);
+    if (!photo.blob) return "";
+    let url = photoUrls.get(photo.id);
+    if (!url) { url = URL.createObjectURL(photo.blob); photoUrls.set(photo.id, url); }
+    return `<button class="photo-tile" data-puppy="${puppy?.id ?? ""}"><img src="${url}" alt="${esc(photo.caption || `Photo de ${puppy?.name ?? "l’animal"}`)}"><span><strong>${esc(puppy?.name ?? "")}</strong><small>${esc(photo.caption || "Un souvenir tout doux")}</small></span></button>`;
+  }).join("");
+  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Les petits souvenirs</p><h1>Galerie photos</h1><p>Tous les moments de la portée, réunis ici.</p></header>
+    ${photos ? `<div class="photo-grid">${photos}</div>` : `<div class="empty-card"><div class="empty-icon">▧</div><h2>La galerie attend ses premiers souvenirs</h2><p>Ajoutez des photos depuis la fiche de chaque ${currentAnimalWord(true)}.</p>${state.puppies[0] ? `<button class="button button--soft" data-puppy="${state.puppies[0].id}">Ouvrir une fiche</button>` : ""}</div>`}
+  </section>`);
+}
+
+// Onglet « Gestion » : clients, reproducteurs, finances et sauvegarde (4 sous-sections)
+function renderManagement() {
+  const tabButtons = [
+    ["clients", "Clients"], ["breeding", "Parents"], ["finance", "Finances"], ["backup", "Sauvegarde"],
+  ].map(([id, label]) => `<button class="management-tab ${state.section === id ? "active" : ""}" data-section="${id}">${label}</button>`).join("");
+  let content = "";
+  if (state.section === "clients") {
+    const list = state.clients.map((client) => `<article class="record-card"><strong>${esc(client.name)}</strong><span>${esc(client.email || "E-mail non renseigné")} ${client.phone ? `· ${esc(client.phone)}` : ""}</span></article>`).join("");
+    const placements = state.puppies.map((puppy) => `<article class="placement-card"><strong>${esc(puppy.name)}</strong><div class="two-fields">
+      <label>Statut<select data-placement-status="${puppy.id}"><option value="disponible" ${puppy.status === "disponible" ? "selected" : ""}>Disponible</option><option value="réservé" ${puppy.status === "réservé" ? "selected" : ""}>Réservé</option><option value="adopté" ${puppy.status === "adopté" ? "selected" : ""}>Adopté</option></select></label>
+      <label>Contact<select data-placement-client="${puppy.id}"><option value="">Aucun</option>${state.clients.map((client) => `<option value="${client.id}" ${puppy.owner_client_id === client.id ? "selected" : ""}>${esc(client.name)}</option>`).join("")}</select></label></div></article>`).join("");
+    content = `<div class="section-title-row"><div><h2>Clients & placements</h2><p>Coordonnées et suivi des réservations.</p></div><button class="icon-button" data-modal="client" aria-label="Ajouter un client">＋</button></div>${list || `<p class="empty-inline">Aucun contact enregistré.</p>`}<h3 class="subheading">Animaux et placements</h3>${placements || `<p class="empty-inline">Aucun animal dans cette portée.</p>`}`;
+  } else if (state.section === "breeding") {
+    const parents = state.breeders.map((animal) => `<article class="record-card"><strong>${esc(animal.name)}</strong><span>${animal.sex === "F" ? "Femelle" : "Mâle"} · ${esc(animal.breed)} · ${animal.species === "chien" ? "Chien" : "Chat"}</span>${animal.registration_number ? `<small>Identification : ${esc(animal.registration_number)}</small>` : ""}</article>`).join("");
+    const matings = state.matings.map((mating) => {
+      const female = state.breeders.find((item) => item.id === mating.female_id);
+      const male = state.breeders.find((item) => item.id === mating.male_id);
+      return `<article class="record-card"><strong>${esc(female?.name ?? "Femelle")} × ${esc(male?.name ?? "Mâle")}</strong><span>Saillie le ${shortDate(mating.mating_date, { day: "numeric", month: "long", year: "numeric" })}</span></article>`;
+    }).join("");
+    content = `<div class="section-title-row"><div><h2>Reproducteurs</h2><p>Fiches des parents et saillies.</p></div><button class="icon-button" data-modal="breeder" aria-label="Ajouter un reproducteur">＋</button></div>${parents || `<p class="empty-inline">Ajoutez les parents de vos portées.</p>`}<button class="button button--soft button--wide" data-modal="mating">＋ Enregistrer une saillie</button><h3 class="subheading">Historique des saillies</h3>${matings || `<p class="empty-inline">Aucune saillie enregistrée.</p>`}`;
+  } else if (state.section === "finance") {
+    const income = state.finances.filter((item) => item.entry_type === "recette").reduce((sum, item) => sum + item.amount_cents, 0);
+    const expenses = state.finances.filter((item) => item.entry_type === "depense").reduce((sum, item) => sum + item.amount_cents, 0);
+    const rows = state.finances.map((item) => `<article class="record-card record-card--row"><div><strong>${esc(item.category)}</strong><span>${shortDate(item.entry_date)}</span></div><strong class="${item.entry_type === "recette" ? "positive-text" : "negative-text"}">${item.entry_type === "recette" ? "+" : "−"}${money(item.amount_cents)}</strong></article>`).join("");
+    content = `<div class="section-title-row"><div><h2>Bilan de ${esc(currentLitter()?.name ?? "la portée")}</h2><p>Recettes et dépenses locales.</p></div><button class="icon-button" data-modal="finance" aria-label="Ajouter une écriture">＋</button></div>
+      <div class="finance-summary"><div><small>Recettes</small><strong>${money(income)}</strong></div><div><small>Dépenses</small><strong>${money(expenses)}</strong></div><div><small>Solde</small><strong class="${income - expenses < 0 ? "negative-text" : "positive-text"}">${money(income - expenses)}</strong></div></div>
+      ${rows || `<p class="empty-inline">Aucune écriture financière.</p>`}`;
+  } else {
+    content = `<div class="section-title-row"><div><h2>Sauvegarde locale</h2><p>Exportez les données et photos avant de changer de téléphone.</p></div></div>
+      <button class="button button--primary button--wide" data-action="backup-export">Télécharger la sauvegarde JSON</button>
+      <label class="button button--soft button--wide file-button">Restaurer une sauvegarde<input type="file" accept="application/json,.json" data-backup-import></label>
+      <p class="privacy-note">La restauration remplace les données de gestion présentes sur cet appareil, mais conserve votre compte local.</p>`;
+  }
+  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Outils pour l’éleveur</p><h1>Gestion</h1><p>Contacts, reproduction, finances et sécurité des données.</p></header><div class="management-tabs">${tabButtons}</div><div class="management-content">${content}</div></section>`);
+}
+
+// Carte récapitulative du propriétaire (c'est elle qui est imprimée / enregistrée en PDF)
+function ownerCard(puppy) {
+  const litter = state.litters.find((item) => item.id === puppy.litter_id);
+  return `<article class="owner-card">
+    <div class="owner-card-header"><span class="owner-kicker">LitterLog · carnet de portée</span><h2>${esc(puppy.name)}</h2><p>${esc(litter?.breed ?? "")} · ${puppy.sex === "M" ? "Mâle" : "Femelle"} · collier ${collarColors[puppy.collar_color]?.[0] ?? "—"}</p>
+      <div class="owner-metrics"><span><small>Naissance</small><strong>${shortDate(litter?.birth_date, { day: "numeric", month: "long", year: "numeric" })}</strong></span><span><small>Poids actuel</small><strong>${puppy.latest_weight_g ?? puppy.birth_weight_g} g</strong></span></div>
+    </div>
+    <div class="owner-card-body"><h3>Évolution du poids</h3>${weightSvg(state.weights)}
+      <h3>Carnet de santé</h3>${state.health.length ? `<ul>${state.health.map((event) => `<li>${esc(event.title)} · ${eventLabels[event.event_type] ?? "Soin"} · ${shortDate(event.event_date)}</li>`).join("")}</ul>` : `<p>Aucun soin consigné.</p>`}
+      <footer>Avec douceur, ${esc(litter?.name ?? "")} · LitterLog hors ligne</footer>
+    </div></article>`;
+}
+
+// Onglet « Partager » : choix de l'animal + aperçu de la fiche propriétaire
+async function renderShare() {
+  if (!state.puppies.length) return shell(`<section class="screen-stack"><h1>Partager</h1><div class="empty-card">Ajoutez un animal avant de préparer une fiche.</div></section>`);
+  const puppy = state.puppies.find((item) => item.id === state.selectedPuppy) ?? state.puppies[0];
+  state.selectedPuppy = puppy.id;
+  state.weights = await listWeights(puppy.id);
+  state.health = await listHealthEvents(puppy.id);
+  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Un résumé pour la famille</p><h1>Fiche propriétaire</h1><p>Imprimez ou choisissez « Enregistrer en PDF ».</p></header>
+    <label class="field-label">Choisir un animal<select data-share-puppy>${state.puppies.map((item) => `<option value="${item.id}" ${item.id === puppy.id ? "selected" : ""}>${esc(item.name)}</option>`).join("")}</select></label>
+    ${ownerCard(puppy)}
+    <button class="button button--primary button--wide" data-action="print-pdf">Imprimer / Enregistrer en PDF</button>
+    <button class="button button--soft button--wide" data-action="share-text">Partager les informations</button>
+  </section>`);
+}
+
+// Point central : recharge les données puis dessine l'onglet actif. À appeler après chaque modification.
+async function render() {
+  if (!state.account) return renderAccess();
+  await refreshData();
+  if (state.tab === "litter") return renderDashboard();
+  if (state.tab === "weigh") return renderWeigh();
+  if (state.tab === "photos") return renderPhotos();
+  if (state.tab === "manage") return renderManagement();
+  return renderShare();
+}
+
+// Génère un champ de formulaire (libellé + input) pour éviter de répéter le HTML
+function field(name, label, options = {}) {
+  const { type = "text", required = false, value = "", placeholder = "", min = "", step = "" } = options;
+  return `<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${required ? "required" : ""} ${min ? `min="${min}"` : ""} ${step ? `step="${step}"` : ""}></label>`;
+}
+
+// Fenêtres de saisie (nouvelle portée, animal, rappel, client, reproducteur, saillie, écriture financière)
+function renderModal() {
+  const litter = currentLitter();
+  const head = (title) => `<div class="modal-heading"><h2>${title}</h2><button class="icon-button" data-action="close-modal" aria-label="Fermer">×</button></div>`;
+  if (state.modal === "litter") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="litter">${head("Nouvelle portée")}
+    ${field("name", "Nom de la portée", { required: true, placeholder: "Ex. Portée du printemps" })}
+    <div class="two-fields"><label>Espèce<select name="species"><option value="chien">Chien</option><option value="chat">Chat</option></select></label>${field("breed", "Race", { required: true, placeholder: "Ex. Golden Retriever" })}</div>
+    ${field("birthDate", "Date de naissance", { type: "date", required: true, value: todayString() })}
+    <div class="two-fields">${field("motherName", "Mère")}${field("fatherName", "Père")}</div>
+    <button class="button button--primary button--wide">Créer la portée</button></form></div>`;
+  if (state.modal === "puppy") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="puppy">${head(`Ajouter un ${currentAnimalWord(true)}`)}
+    ${field("name", "Nom", { required: true })}
+    <div class="two-fields"><label>Sexe<select name="sex"><option value="M">Mâle</option><option value="F">Femelle</option></select></label><label>Collier<select name="collarColor">${Object.entries(collarColors).map(([key, value]) => `<option value="${key}">${value[0]}</option>`).join("")}</select></label></div>
+    ${field("birthWeightG", "Poids de naissance (g)", { type: "number", min: "1", step: "1", required: true })}
+    <button class="button button--primary button--wide">Créer la fiche</button></form></div>`;
+  if (state.modal === "reminder") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="reminder">${head("Nouveau rappel")}
+    ${field("title", "Rappel", { required: true, placeholder: "Ex. Prochain vermifuge" })}
+    ${field("reminderDate", "Date", { type: "date", value: todayString(), required: true })}
+    <label>Animal (facultatif)<select name="puppyId"><option value="">Toute la portée</option>${state.puppies.map((puppy) => `<option value="${puppy.id}">${esc(puppy.name)}</option>`).join("")}</select></label>
+    <button class="button button--primary button--wide">Enregistrer le rappel</button></form></div>`;
+  if (state.modal === "client") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="client">${head("Nouveau contact")}
+    ${field("name", "Nom du client", { required: true })}
+    ${field("email", "E-mail", { type: "email" })}${field("phone", "Téléphone", { type: "tel" })}
+    <button class="button button--primary button--wide">Enregistrer le contact</button></form></div>`;
+  if (state.modal === "breeder") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="breeder">${head("Nouveau reproducteur")}
+    ${field("name", "Nom", { required: true })}${field("breed", "Race", { required: true })}
+    <div class="two-fields"><label>Espèce<select name="species"><option value="chien" ${litter?.species === "chien" ? "selected" : ""}>Chien</option><option value="chat" ${litter?.species === "chat" ? "selected" : ""}>Chat</option></select></label><label>Sexe<select name="sex"><option value="F">Femelle</option><option value="M">Mâle</option></select></label></div>
+    ${field("registrationNumber", "Identification (facultatif)")}
+    <button class="button button--primary button--wide">Enregistrer</button></form></div>`;
+  if (state.modal === "mating") {
+    const species = litter?.species;
+    const females = state.breeders.filter((animal) => animal.sex === "F" && animal.species === species);
+    const males = state.breeders.filter((animal) => animal.sex === "M" && animal.species === species);
+    return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="mating">${head("Enregistrer une saillie")}
+      <label>Femelle<select name="femaleId" required><option value="">Choisir…</option>${females.map((animal) => `<option value="${animal.id}">${esc(animal.name)}</option>`).join("")}</select></label>
+      <label>Mâle<select name="maleId" required><option value="">Choisir…</option>${males.map((animal) => `<option value="${animal.id}">${esc(animal.name)}</option>`).join("")}</select></label>
+      ${field("matingDate", "Date de saillie", { type: "date", value: todayString(), required: true })}
+      <button class="button button--primary button--wide">Enregistrer la saillie</button></form></div>`;
+  }
+  if (state.modal === "finance") return `<div class="modal-backdrop" data-action="close-backdrop"><form class="modal-card" data-form="finance">${head("Nouvelle écriture")}
+    <div class="two-fields"><label>Type<select name="entryType"><option value="depense">Dépense</option><option value="recette">Recette</option></select></label>${field("amount", "Montant (€)", { type: "number", min: "0.01", step: "0.01", required: true })}</div>
+    ${field("category", "Catégorie", { required: true, placeholder: "Ex. Vétérinaire" })}
+    ${field("entryDate", "Date", { type: "date", value: todayString(), required: true })}
+    <button class="button button--primary button--wide">Enregistrer</button></form></div>`;
+  return "";
+}
+
+// Courbe de poids dessinée en SVG (aucune bibliothèque externe nécessaire)
+function weightSvg(weights) {
+  const values = [...weights].reverse();
+  if (values.length < 2) return `<div class="chart-empty">Ajoutez plusieurs pesées pour afficher la courbe.</div>`;
+  const min = Math.min(...values.map((entry) => entry.weight_g));
+  const max = Math.max(...values.map((entry) => entry.weight_g));
+  const span = Math.max(1, max - min);
+  const points = values.map((entry, index) => {
+    const x = 14 + (index / (values.length - 1)) * 272;
+    const y = 124 - ((entry.weight_g - min) / span) * 96;
+    return `${x},${y}`;
+  }).join(" ");
+  const dots = values.map((entry, index) => {
+    const x = 14 + (index / (values.length - 1)) * 272;
+    const y = 124 - ((entry.weight_g - min) / span) * 96;
+    return `<circle cx="${x}" cy="${y}" r="4" fill="#477653"><title>${entry.weight_g} g · ${shortDate(entry.recorded_at)}</title></circle>`;
+  }).join("");
+  return `<svg class="weight-chart" viewBox="0 0 300 145" role="img" aria-label="Courbe d’évolution du poids"><path d="M14 124H286M14 76H286M14 28H286" stroke="#e8ece6" stroke-dasharray="4 5"/><polyline points="${points}" fill="none" stroke="#477653" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>${dots}</svg>`;
+}
+
+// Fiche détaillée d'un animal (courbe, pesées, santé, photos), affichée en fenêtre par-dessus l'écran
+function renderPuppyDetail() {
+  const puppy = state.puppies.find((item) => item.id === state.detailId);
+  if (!puppy) return "";
+  const weights = state.weights;
+  const health = state.health;
+  const photos = state.photos.filter((photo) => photo.puppy_id === puppy.id && photo.blob).map((photo) => {
+    let url = photoUrls.get(photo.id);
+    if (!url) { url = URL.createObjectURL(photo.blob); photoUrls.set(photo.id, url); }
+    return `<figure class="detail-photo"><img src="${url}" alt="${esc(photo.caption || `Photo de ${puppy.name}`)}"><figcaption>${esc(photo.caption || "Petit souvenir")}</figcaption></figure>`;
+  }).join("");
+  return `<div class="modal-backdrop detail-backdrop" data-action="close-detail"><section class="detail-sheet" aria-label="Fiche de ${esc(puppy.name)}">
+    <div class="modal-heading"><div>${collar(puppy.collar_color)}<h2>${esc(puppy.name)}</h2></div><button class="icon-button" data-action="close-detail" aria-label="Fermer">×</button></div>
+    <p class="muted">${currentAnimalWord(true)} · ${puppy.sex === "M" ? "Mâle" : "Femelle"} · ${puppy.status}</p>
+    <div class="detail-metrics"><span><small>Poids naissance</small><strong>${puppy.birth_weight_g} g</strong></span><span><small>Dernier poids</small><strong>${weights[0]?.weight_g ?? "—"} g</strong></span></div>
+    <section class="detail-block"><h3>Courbe de croissance</h3>${weightSvg(weights)}</section>
+    <section class="detail-block"><div class="section-title-row"><h3>Pesées</h3><button class="button button--soft button--small" data-action="switch-weigh">＋ Peser</button></div>
+      ${weights.slice(0, 5).map((weight, index) => `<div class="history-row"><span>${shortDate(weight.recorded_at, { weekday: "short", day: "numeric", month: "short" })}</span><strong>${weight.weight_g} g ${index < weights.length - 1 ? `<small>${weight.weight_g - weights[index + 1].weight_g >= 0 ? "+" : ""}${weight.weight_g - weights[index + 1].weight_g} g</small>` : ""}</strong></div>`).join("") || `<p class="empty-inline">Aucune pesée.</p>`}
+    </section>
+    <section class="detail-block"><div class="section-title-row"><h3>Carnet de santé</h3><button class="button button--soft button--small" data-action="add-health">＋ Soin</button></div>
+      ${health.slice(0, 6).map((event) => `<div class="history-row"><span>${esc(event.title)}<small>${eventLabels[event.event_type] ?? "Soin"}</small></span><strong>${shortDate(event.event_date)}</strong></div>`).join("") || `<p class="empty-inline">Pas encore d’événement.</p>`}
+    </section>
+    <section class="detail-block"><div class="section-title-row"><h3>Photos</h3><label class="button button--soft button--small file-button">＋ Photo<input type="file" accept="image/*" capture="environment" data-photo-upload="${puppy.id}"></label></div>
+      <div class="detail-photo-grid">${photos || `<p class="empty-inline">Aucune photo pour le moment.</p>`}</div>
+    </section>
+  </section></div>`;
+}
+
+// Petite fenêtre « Ajouter un soin », ouverte au-dessus de la fiche détail
+function renderHealthForm() {
+  const puppy = state.puppies.find((item) => item.id === state.selectedPuppy);
+  if (!puppy) return;
+  state.modal = "health";
+  root.insertAdjacentHTML("beforeend", `<div class="modal-backdrop nested-modal"><form class="modal-card" data-form="health">
+    <div class="modal-heading"><h2>Ajouter un soin</h2><button class="icon-button" data-action="close-health" aria-label="Fermer">×</button></div>
+    <label>Type<select name="eventType">${Object.entries(eventLabels).map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label>
+    ${field("title", "Titre", { required: true, placeholder: "Ex. Première dose de vermifuge" })}
+    ${field("eventDate", "Date", { type: "date", value: todayString(), required: true })}
+    <button class="button button--primary button--wide">Enregistrer le soin</button></form></div>`);
+}
+
+// Affiche un message d'erreur à l'utilisateur
+function toastError(error) {
+  state.error = error instanceof Error ? error.message : "Une erreur est survenue.";
+  if (state.account) void render();
+  else renderAccess(state.error);
+}
+
+// CLICS : un seul écouteur pour tous les boutons. L'attribut data-* du bouton dit quoi faire
+// (data-tab = changer d'onglet, data-modal = ouvrir une fenêtre, data-puppy = ouvrir une fiche…).
+root.addEventListener("click", async (event) => {
+  const target = event.target.closest("button, [data-modal], [data-puppy], [data-action]");
+  if (!target) return;
+  if (target.dataset.tab) { state.tab = target.dataset.tab; state.detailId = null; await render(); return; }
+  if (target.dataset.section) { state.section = target.dataset.section; await render(); return; }
+  if (target.dataset.modal) { state.modal = target.dataset.modal; await render(); return; }
+  if (target.dataset.puppy) {
+    state.selectedPuppy = target.dataset.puppy;
+    state.detailId = target.dataset.puppy;
+    state.weights = await listWeights(state.detailId);
+    state.health = await listHealthEvents(state.detailId);
+    await render();
+    return;
+  }
+  if (target.dataset.selectPuppy) { state.selectedPuppy = target.dataset.selectPuppy; await render(); return; }
+  if (target.dataset.completeReminder) {
+    try { await completeReminder(target.dataset.completeReminder); await render(); } catch (error) { toastError(error); }
+    return;
+  }
+  const action = target.dataset.action;
+  if (action === "home") { state.tab = "litter"; state.detailId = null; await render(); }
+  else if (action === "logout") { state.account = null; state.selectedPuppy = null; state.detailId = null; renderAccess(); }
+  else if (action === "clear-error") { state.error = ""; await render(); }
+  else if (action === "close-modal") { state.modal = ""; await render(); }
+  else if (action === "close-backdrop" && event.target === target) { state.modal = ""; await render(); }
+  else if (action === "close-detail" && (target === event.target || target.matches("button")))   { state.detailId = null; await render(); }
+  else if (action === "add-health") renderHealthForm();
+    else if (action === "close-health") { root.querySelector(".nested-modal")?.remove(); state.modal = ""; }
+    else if (action === "switch-weigh") { state.tab = "weigh"; state.detailId = null; await render(); }
+  else if (action === "print-pdf") {
+    document.body.classList.add("printing-owner");
+    window.addEventListener("afterprint", () => document.body.classList.remove("printing-owner"), { once: true });
+    window.print();
+  } else if (action === "share-text") {
+    const puppy = state.puppies.find((item) => item.id === state.selectedPuppy);
+    const text = `${puppy?.name} · ${currentLitter()?.breed} · ${puppy?.latest_weight_g ?? puppy?.birth_weight_g} g`;
+    if (navigator.share) await navigator.share({ title: `Suivi de ${puppy?.name}`, text }).catch(() => {});
+    else if (navigator.clipboard) await navigator.clipboard.writeText(text);
+  } else if (action === "backup-export") {
+    try {
+      const backup = await createBackup();
+      const url = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url; link.download = `litterlog-sauvegarde-${todayString()}.json`; link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) { toastError(error); }
+  } else if (action === "install-app") {
+    if (state.installPrompt) {
+      await state.installPrompt.prompt();
+      state.installPrompt = null;
+      await render();
+    } else {
+      alert("Sur iPhone : ouvrez cette page dans Safari, touchez Partager, puis « Sur l’écran d’accueil ». Sur Android, ouvrez le menu du navigateur et choisissez « Installer l’application ».");
+    }
+  }
+});
+
+// CHANGEMENTS de liste déroulante / fichier : choix de portée, statut de placement, ajout de photo, restauration
+root.addEventListener("change", async (event) => {
+  const target = event.target;
+  try {
+    if (target.matches("[data-change-litter]")) {
+      state.litterId = target.value;
+      await render();
+    } else if (target.matches("[data-share-puppy]")) {
+      state.selectedPuppy = target.value;
+      await render();
+    } else if (target.matches("[data-placement-status]")) {
+      const puppy = state.puppies.find((item) => item.id === target.dataset.placementStatus);
+      const ownerSelect = root.querySelector(`[data-placement-client="${CSS.escape(puppy.id)}"]`);
+      await setPuppyPlacement(puppy.id, target.value, ownerSelect.value || null);
+      await render();
+    } else if (target.matches("[data-placement-client]")) {
+      const puppy = state.puppies.find((item) => item.id === target.dataset.placementClient);
+      const statusSelect = root.querySelector(`[data-placement-status="${CSS.escape(puppy.id)}"]`);
+      await setPuppyPlacement(puppy.id, statusSelect.value, target.value || null);
+      await render();
+    } else if (target.matches("[data-photo-upload]")) {
+      const file = target.files?.[0];
+      if (!file || !file.type.startsWith("image/")) throw new Error("Choisissez un fichier image.");
+      const blob = await compressPhoto(file);
+      await addPhoto({ puppyId: target.dataset.photoUpload, blob, caption: file.name });
+      await refreshData();
+      state.weights = await listWeights(state.detailId);
+      state.health = await listHealthEvents(state.detailId);
+      await render();
+    } else if (target.matches("[data-backup-import]")) {
+      const file = target.files?.[0];
+      if (!file) return;
+      const contents = JSON.parse(await file.text());
+      if (!confirm("La restauration va remplacer les données présentes sur cet appareil. Continuer ?")) return;
+      await restoreBackup(contents);
+      await refreshData();
+      await render();
+      alert("Sauvegarde restaurée.");
+    }
+  } catch (error) { toastError(error); }
+});
+
+// FORMULAIRES : chaque <form data-form="..."> est traité ici selon son type (connexion, pesée, rappel, finance…)
+root.addEventListener("submit", async (event) => {
+  const form = event.target.closest("form[data-form]");
+  if (!form) return;
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(form).entries());
+  const kind = form.dataset.form;
+  state.busy = true;
+  const button = form.querySelector('button[type="submit"], button:not([type])');
+  if (button) button.disabled = true;
+  try {
+    if (kind === "access") {
+      state.account = state.hasAccount
+        ? await loginLocalAccount(data.email, data.password)
+        : await createLocalAccount(data.name, data.email, data.password);
+      state.hasAccount = true;
+      await refreshData();
+    } else if (kind === "litter") {
+      const litter = await createLitter({
+        name: data.name, species: data.species, breed: data.breed,
+        birthDate: data.birthDate, motherName: data.motherName, fatherName: data.fatherName,
+      });
+      state.litterId = litter.id; state.modal = "";
+    } else if (kind === "puppy") {
+      const puppy = await createPuppy({
+        litterId: currentLitter().id, name: data.name, collarColor: data.collarColor,
+        sex: data.sex, birthWeightG: Number(data.birthWeightG),
+      });
+      state.selectedPuppy = puppy.id; state.modal = "";
+    } else if (kind === "weigh") {
+      const currentIndex = state.puppies.findIndex((puppy) => puppy.id === state.selectedPuppy);
+      const selected = state.puppies[currentIndex] ?? state.puppies[0];
+      await quickWeigh(selected.id, Number(data.weight));
+      const next = state.puppies[(currentIndex + 1) % state.puppies.length] ?? selected;
+      state.selectedPuppy = next.id;
+    } else if (kind === "reminder") {
+      await addReminder({
+        litterId: currentLitter().id, title: data.title, reminderDate: data.reminderDate,
+        puppyId: data.puppyId || null,
+      });
+      state.modal = "";
+    } else if (kind === "client") {
+      await addClient({ name: data.name, email: data.email, phone: data.phone });
+      state.modal = "";
+    } else if (kind === "breeder") {
+      await addBreeder({
+        name: data.name, species: data.species, sex: data.sex, breed: data.breed,
+        registrationNumber: data.registrationNumber,
+      });
+      state.modal = "";
+    } else if (kind === "mating") {
+      await addMating({ femaleId: data.femaleId, maleId: data.maleId, matingDate: data.matingDate });
+      state.modal = "";
+    } else if (kind === "finance") {
+      const amountCents = Math.round(Number(data.amount.replace(",", ".")) * 100);
+      if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new Error("Montant invalide.");
+      await addFinance({
+        litterId: currentLitter().id, entryType: data.entryType, category: data.category,
+        amountCents, entryDate: data.entryDate,
+      });
+      state.modal = "";
+    } else if (kind === "health") {
+      await addHealthEvent({
+        puppyId: state.detailId, eventType: data.eventType, title: data.title,
+        eventDate: data.eventDate, notes: "",
+      });
+      state.health = await listHealthEvents(state.detailId);
+      root.querySelector(".nested-modal")?.remove();
+      state.modal = "";
+    }
+    await render();
+  } catch (error) {
+    state.busy = false;
+    if (kind === "access") renderAccess(error.message);
+    else toastError(error);
+  } finally {
+    state.busy = false;
+  }
+});
+
+// Réduit la photo à 1440 px max et la compresse en JPEG avant stockage (économise la mémoire du téléphone)
+async function compressPhoto(file) {
+  const image = await createImageBitmap(file);
+  const ratio = Math.min(1, 1440 / Math.max(image.width, image.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(image.width * ratio));
+  canvas.height = Math.max(1, Math.round(image.height * ratio));
+  canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+  image.close();
+  return new Promise((resolve, reject) => canvas.toBlob(
+    (blob) => blob ? resolve(blob) : reject(new Error("La photo n’a pas pu être compressée.")),
+    "image/jpeg",
+    0.82,
+  ));
+}
+
+// Active le service worker (public/sw.js) : c'est lui qui permet d'ouvrir l'app sans connexion internet
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch((error) => console.error("Service worker indisponible", error));
+  });
+}
+
+// Chrome/Android propose l'installation : on garde l'événement pour l'afficher au clic sur le bouton ↓
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  state.installPrompt = event;
+});
+// Point de départ de l'application, une fois la page chargée
+window.addEventListener("load", () => {
+  void openAccess();
+});

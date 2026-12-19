@@ -1,0 +1,61 @@
+# LitterLog
+
+LitterLog est une PWA mobile-first écrite en HTML, CSS et JavaScript natifs. Elle fonctionne hors ligne après sa première ouverture et conserve les données localement dans IndexedDB.
+
+## Fonctions
+
+- Comptes locaux avec mot de passe haché sur l’appareil.
+- Portées et chiots/chatons, pesées rapides, courbe de croissance, soins et galerie photo.
+- Clients, placements, reproducteurs, saillies, recettes et dépenses.
+- Rappels visibles dans l’application, sauvegarde/restauration JSON incluant les photos.
+- Fiche propriétaire imprimable ou enregistrable en PDF depuis le menu d’impression du téléphone ou du navigateur.
+
+Les comptes et leurs données ne sont ni hébergés ni synchronisés. Chaque éleveur utilise son propre appareil. Les rappels sont affichés dans l’application ; ils ne déclenchent pas de notification système.
+
+## Développer et construire
+
+Prérequis : Node.js 20 ou plus récent.
+
+```bash
+npm install
+npm run lint
+npm run build
+npm run preview
+```
+
+Le dossier `dist/` contient le site statique à publier. Pendant le développement, `npm run dev` lance le serveur Vite.
+
+## Installer chez les éleveurs
+
+La PWA doit être publiée sur un hébergement HTTPS. Après avoir déployé le contenu de `dist/` :
+
+- **Android** : ouvrir le lien avec Chrome, puis choisir « Installer l’application » ou « Ajouter à l’écran d’accueil ».
+- **iPhone/iPad** : ouvrir le lien avec Safari, toucher « Partager », puis « Sur l’écran d’accueil ».
+
+Après la première ouverture en ligne, les fichiers de l’application sont mis en cache et peuvent être réouverts hors ligne. La synchronisation, la récupération distante de mot de passe et les notifications push ne sont pas incluses. Une sauvegarde JSON est nécessaire pour déplacer des données vers un autre appareil.
+
+Une PWA s’installe depuis un lien ; elle ne produit pas d’APK et ne se publie pas directement sur l’App Store ou Google Play.
+
+## Structure
+
+```text
+index.html                 Point d’entrée et métadonnées PWA
+public/manifest.webmanifest Métadonnées d’installation
+public/sw.js               Cache hors ligne
+public/icons/litterlog.svg Icône de l’application
+src/js/app.js              Écrans, formulaires et navigation
+src/js/db.js               IndexedDB, données métier et sauvegardes
+src/css/style.css          Styles mobile-first et impression
+```
+
+### Pourquoi `public/` et `src/` ?
+
+- **`src/`** : le code qu’on écrit et qu’on modifie (JavaScript et CSS). Vite l’assemble, le compacte et le place dans `dist/` lors du `npm run build`.
+- **`public/`** : des fichiers copiés **tels quels** à la racine du site, sans transformation. C’est obligatoire pour :
+  - `sw.js` : un service worker doit être servi depuis la racine (`/sw.js`) pour contrôler tout le site ;
+  - `manifest.webmanifest` : lu directement par le navigateur pour proposer l’installation. Ce fichier est du JSON et ne peut pas contenir de commentaires : il décrit le nom (`name`), l’icône (`icons`), les couleurs (`theme_color`, `background_color`) et le mode plein écran (`display: standalone`) ;
+  - `icons/` : l’icône de l’application.
+- **`dist/`** : le résultat final, généré. À publier en ligne ; ne pas le modifier à la main.
+- **`node_modules/`** : les outils installés par `npm install` (ici, seulement Vite). Ne pas y toucher.
+
+Chaque fichier JS, CSS et HTML commence par un commentaire qui explique son rôle.

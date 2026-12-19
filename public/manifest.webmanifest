@@ -1,0 +1,19 @@
+{
+  "name": "LitterLog — gestion d’élevage",
+  "short_name": "LitterLog",
+  "description": "Carnet hors ligne pour les portées, soins, rendez-vous et finances d’élevage.",
+  "lang": "fr-FR",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f2f3ed",
+  "theme_color": "#264b39",
+  "categories": ["productivity", "lifestyle"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/litterlog.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

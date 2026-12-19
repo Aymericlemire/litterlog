@@ -1,0 +1,31 @@
+<!doctype html>
+<!--
+  LitterLog — page unique de l'application (PWA).
+  - Le navigateur charge cette page, puis /src/js/app.js dessine tous les écrans dans <div id="root">.
+  - "public/" contient les fichiers copiés tels quels (icône, manifest, service worker).
+  - "src/" contient le code qu'on écrit (JS + CSS) ; Vite l'assemble dans "dist/" au build.
+-->
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- Affichage adapté au téléphone (viewport-fit=cover gère l'encoche de l'iPhone) -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- Couleur de la barre du navigateur / de l'app installée -->
+    <meta name="theme-color" content="#264b39" />
+    <meta name="description" content="Suivi hors-ligne des portées, pesées et soins de vos chiots et chatons." />
+    <!-- Réglages iPhone : l'app s'ouvre en plein écran une fois ajoutée à l'écran d'accueil -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="LitterLog" />
+    <!-- Le manifest décrit l'app (nom, icône, couleurs) pour permettre son installation -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icons/litterlog.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <title>LitterLog — gestion d’élevage</title>
+  </head>
+  <body>
+    <!-- Conteneur vide : app.js y injecte l'interface -->
+    <div id="root"></div>
+    <script type="module" src="/src/js/app.js"></script>
+  </body>
+</html>
