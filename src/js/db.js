@@ -136,9 +136,14 @@ export async function createPuppy(input) {
     status: "disponible", owner_client_id: null, rank: Date.now(),
   };
   await add("puppies", puppy);
+  // Le poids de naissance est daté du jour de naissance de la portée (et non d'aujourd'hui),
+  // pour que la courbe de croissance démarre au bon endroit même si l'animal est saisi plus tard.
+  const litter = await get("litters", input.litterId);
+  const born = litter?.birth_date ? new Date(`${litter.birth_date}T12:00:00`) : new Date();
+  const recordedAt = born > new Date() ? new Date() : born;
   await add("weights", {
     id: newId(), puppy_id: puppy.id, weight_g: puppy.birth_weight_g,
-    recorded_at: new Date().toISOString(), note: "Poids de naissance",
+    recorded_at: recordedAt.toISOString(), note: "Poids de naissance",
   });
   return puppy;
 }

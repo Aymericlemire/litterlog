@@ -5,7 +5,7 @@
  * est alors tout le dossier du site, que celui-ci soit à la racine ou dans un sous-dossier (GitHub Pages).
  */
 // Changer ce numéro force les téléphones à renouveler leur cache après une mise à jour
-const CACHE_NAME = "litterlog-pwa-v2";
+const CACHE_NAME = "litterlog-pwa-v3";
 // Adresse du dossier où l'app est installée (ex. https://nom.github.io/litterlog/)
 const SCOPE = self.registration.scope;
 // Fichiers mis en cache dès l'installation (les fichiers JS/CSS sont ajoutés automatiquement ci-dessous)
@@ -46,13 +46,14 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   // Stratégie "réseau d'abord" : on prend la version en ligne si possible (toujours à jour),
-  // sinon la copie en cache (mode hors ligne).
+  // sinon la copie en cache (mode hors ligne). "no-cache" force le navigateur à vérifier auprès du
+  // serveur au lieu de réutiliser une copie périmée de son cache HTTP (GitHub Pages en garde une 10 min).
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
 
   event.respondWith(
-    fetch(request).then((response) => {
+    fetch(request, { cache: "no-cache" }).then((response) => {
       if (response.ok) {
         const copy = response.clone();
         void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));

@@ -53,6 +53,7 @@ const state = {
   litterId: null, litters: [], puppies: [], weights: [], health: [],
   reminders: [], clients: [], breeders: [], matings: [], finances: [], photos: [],
   selectedPuppy: null, detailId: null, lightbox: null, modal: "", error: "", busy: false, installPrompt: null,
+  updateReady: false,
 };
 // Adresses temporaires des photos (créées à partir des fichiers stockés)
 const photoUrls = new Map();
@@ -179,14 +180,37 @@ async function showAccess(error = "") {
   renderAccess(error);
 }
 
+// Les premières versions créaient une portée d'exemple (6 chiots, des pesées). On la supprime automatiquement
+// UNIQUEMENT si elle est intacte : mêmes noms, uniquement les pesées d'origine, aucun soin, photo, rappel
+// ni écriture financière. Dès que l'éleveur y a ajouté quoi que ce soit, on n'y touche pas.
+async function removeUntouchedDemoData() {
+  const demoNames = ["Atlas", "Bella", "Charlie", "Daisy", "Elliot", "Fleur"];
+  const photoOwners = new Set((await listPhotos()).map((photo) => photo.puppy_id));
+  for (const litter of (await listLitters()).filter(isDemoLitter)) {
+    const puppies = await listPuppies(litter.id);
+    if (puppies.length !== demoNames.length || !puppies.every((puppy) => demoNames.includes(puppy.name))) continue;
+    let untouched = (await listReminders(litter.id)).length === 0 && (await listFinances(litter.id)).length === 0;
+    for (const puppy of puppies) {
+      if (!untouched) break;
+      untouched = (await listWeights(puppy.id)).length === 6
+        && (await listHealthEvents(puppy.id)).length === 0
+        && !photoOwners.has(puppy.id);
+    }
+    if (untouched) await deleteLitter(litter.id);
+  }
+}
+
 // Ouvre la session d'un compte : branche SA base de données, puis affiche l'application
 async function enterApp(account) {
   useDatabase(account.dbName);
+  await removeUntouchedDemoData();
   Object.assign(state, {
     account, tab: "litter", section: "clients", litterId: null,
     selectedPuppy: null, detailId: null, lightbox: null, modal: "", error: "",
   });
   await render();
+  // Précharge en arrière-plan le générateur de PDF pour qu'il marche aussi sans connexion
+  void import("./pdf.js").catch(() => {});
 }
 
 // Ferme la session : débranche la base, efface les données en mémoire, retour à l'écran d'accès
@@ -272,6 +296,7 @@ function shell(content) {
         </div>
       </header>
       <main class="app-main">
+        ${state.updateReady ? `<div class="update-banner" role="status"><span>Une nouvelle version de LitterLog est disponible.</span><button data-action="reload-app">Actualiser</button></div>` : ""}
         ${state.error ? `<div class="error-banner" role="alert">${esc(state.error)}<button data-action="clear-error" aria-label="Fermer">×</button></div>` : ""}
         ${content}
       </main>
@@ -295,7 +320,16 @@ function daysOld(date) {
 // Onglet « Portée » : alertes (pas pesé depuis 24 h ou gain < 5 g), rappels, liste des animaux
 async function renderDashboard() {
   const litter = currentLitter();
-  if (!litter) return shell(`<div class="empty-card"><div class="empty-icon">🐾</div><h1>Bienvenue dans LitterLog</h1><p>Votre carnet est vide pour l’instant. Créez votre première portée, puis ajoutez-y vos chiots ou chatons.</p><button class="button button--primary" data-modal="litter">Créer ma première portée</button></div>`);
+  if (!litter) {
+    const firstName = esc(state.account.name.trim().split(/\s+/)[0]);
+    return shell(`<div class="empty-card welcome-card"><div class="empty-icon">🐾</div><h1>Bienvenue ${firstName}</h1><p>Votre carnet est vide : tout reste à écrire. Voici comment démarrer en trois étapes.</p>
+      <ol class="welcome-steps">
+        <li><span>1</span><div><strong>Créez une portée</strong><small>Espèce, race (plus de 350 proposées) et date de naissance.</small></div></li>
+        <li><span>2</span><div><strong>Ajoutez vos chiots ou chatons</strong><small>Nom, couleur de collier, poids de naissance et photo.</small></div></li>
+        <li><span>3</span><div><strong>Pesez, soignez, partagez</strong><small>Pesées rapides, vaccins et rendez-vous, puis un carnet PDF pour chaque futur propriétaire.</small></div></li>
+      </ol>
+      <button class="button button--primary button--wide" data-modal="litter">Créer ma première portée</button></div>`);
+  }
   const litters = state.litters;
   const puppiesWithWeights = await Promise.all(state.puppies.map(async (puppy) => ({
     puppy, weights: await listWeights(puppy.id),
@@ -452,33 +486,116 @@ function renderManagement() {
   shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Outils pour l’éleveur</p><h1>Gestion</h1><p>Contacts, reproduction, finances et compte.</p></header><div class="management-tabs">${tabButtons}</div><div class="management-content">${content}</div></section>`);
 }
 
-// Carte récapitulative du propriétaire (c'est elle qui est imprimée / enregistrée en PDF)
+// Propriétaire / adoptant d'un animal (contact choisi dans Gestion > Clients), s'il existe
+function ownerOf(puppy) {
+  const client = state.clients.find((item) => item.id === puppy.owner_client_id);
+  if (client) return { name: client.name, email: client.email, phone: client.phone };
+  return puppy.owner_name ? { name: puppy.owner_name, email: puppy.owner_email || "", phone: "" } : null;
+}
+
+// Rappels à venir qui concernent cet animal (ou toute la portée)
+function upcomingFor(puppy) {
+  return state.reminders.filter((reminder) => !reminder.puppy_id || reminder.puppy_id === puppy.id);
+}
+
+// Aperçu à l'écran de la fiche propriétaire. Le PDF (pdf.js) contient la même chose en plus détaillé :
+// historique complet des pesées, carnet de santé, échéances et album photo, sur plusieurs pages si besoin.
 function ownerCard(puppy) {
   const litter = state.litters.find((item) => item.id === puppy.litter_id);
   const photo = photosOf(puppy.id)[0];
+  const owner = ownerOf(puppy);
+  const latest = state.weights[0];
+  const long = { day: "numeric", month: "long", year: "numeric" };
+  const facts = [
+    ["Naissance", `${shortDate(litter?.birth_date, long)} (J+${daysOld(litter?.birth_date)})`],
+    ["Race", litter?.breed],
+    ["Poids de naissance", `${puppy.birth_weight_g} g`],
+    ["Dernier poids", latest ? `${latest.weight_g} g` : ""],
+    ["Mère", litter?.mother_name],
+    ["Père", litter?.father_name],
+    ["Propriétaire", owner ? [owner.name, owner.email, owner.phone].filter(Boolean).join(" · ") : ""],
+    ["Éleveur", state.account.name],
+  ].filter(([, value]) => value);
+  const recent = state.weights.slice(0, 6).map((weight, index, list) => {
+    const older = state.weights[index + 1];
+    const change = older ? weight.weight_g - older.weight_g : null;
+    return `<tr><td>${shortDate(weight.recorded_at)}</td><td>${weight.weight_g} g</td><td class="${change === null ? "" : change >= 0 ? "positive-text" : "negative-text"}">${change === null ? "—" : `${change >= 0 ? "+" : ""}${change} g`}</td></tr>`;
+  }).join("");
+  const healthRows = state.health.map((event) => `<tr><td>${shortDate(event.event_date)}</td><td><strong>${esc(event.title)}</strong><small>${esc(eventLabels[event.event_type] ?? "Soin")}${event.notes ? ` · ${esc(event.notes)}` : ""}</small></td></tr>`).join("");
+  const upcoming = upcomingFor(puppy).slice(0, 5).map((reminder) => `<tr><td>${shortDate(reminder.reminder_date)}${reminder.reminder_time ? ` ${esc(reminder.reminder_time)}` : ""}</td><td><strong>${esc(reminder.title)}</strong></td></tr>`).join("");
   return `<article class="owner-card">
-    <div class="owner-card-header">${photo ? `<img class="owner-photo" src="${photoUrl(photo)}" alt="Photo de ${esc(puppy.name)}">` : ""}<span class="owner-kicker">LitterLog · carnet de portée</span><h2>${esc(puppy.name)}</h2><p>${esc(litter?.breed ?? "")} · ${puppy.sex === "M" ? "Mâle" : "Femelle"} · collier ${collarColors[puppy.collar_color]?.[0] ?? "—"}</p>
-      <div class="owner-metrics"><span><small>Naissance</small><strong>${shortDate(litter?.birth_date, { day: "numeric", month: "long", year: "numeric" })}</strong></span><span><small>Poids actuel</small><strong>${puppy.latest_weight_g ?? puppy.birth_weight_g} g</strong></span></div>
-    </div>
-    <div class="owner-card-body"><h3>Évolution du poids</h3>${weightSvg(state.weights)}
-      <h3>Carnet de santé</h3>${state.health.length ? `<ul>${state.health.map((event) => `<li>${esc(event.title)} · ${esc(eventLabels[event.event_type] ?? "Soin")} · ${shortDate(event.event_date)}${event.notes ? ` — ${esc(event.notes)}` : ""}</li>`).join("")}</ul>` : `<p>Aucun soin consigné.</p>`}
-      <footer>Avec douceur, ${esc(litter?.name ?? "")} · LitterLog hors ligne</footer>
+    <div class="owner-card-header">${photo ? `<img class="owner-photo" src="${photoUrl(photo)}" alt="Photo de ${esc(puppy.name)}">` : ""}<span class="owner-kicker">LitterLog · carnet de suivi</span><h2>${esc(puppy.name)}</h2><p>${esc(litter?.breed ?? "")} · ${puppy.sex === "M" ? "Mâle" : "Femelle"} · collier ${collarColors[puppy.collar_color]?.[0] ?? "—"}</p></div>
+    <div class="owner-card-body">
+      <h3>Identité</h3><dl class="owner-facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
+      <h3>Évolution du poids</h3>${weightSvg(state.weights)}
+      <table class="owner-table"><tbody>${recent || `<tr><td>Aucune pesée.</td></tr>`}</tbody></table>
+      ${state.weights.length > 6 ? `<p class="owner-more">+ ${state.weights.length - 6} pesée(s) plus anciennes dans le PDF</p>` : ""}
+      <h3>Carnet de santé</h3>
+      ${healthRows ? `<table class="owner-table"><tbody>${healthRows}</tbody></table>` : `<p>Aucun soin consigné.</p>`}
+      ${upcoming ? `<h3>Prochaines échéances</h3><table class="owner-table"><tbody>${upcoming}</tbody></table>` : ""}
+      <footer>Avec douceur, ${esc(litter?.name ?? "")} · ${esc(state.account.name)}</footer>
     </div></article>`;
 }
 
-// Onglet « Partager » : choix de l'animal + aperçu de la fiche propriétaire
+// Onglet « Partager » : choix de l'animal + aperçu + export du carnet de suivi en PDF
 async function renderShare() {
-  if (!state.puppies.length) return shell(`<section class="screen-stack"><h1>Partager</h1><div class="empty-card">Ajoutez un animal avant de préparer une fiche.</div></section>`);
+  if (!state.puppies.length) return shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Un résumé pour la famille</p><h1>Carnet de suivi</h1></header><div class="empty-card"><p>Ajoutez d’abord un ${currentAnimalWord(true)} pour pouvoir préparer son carnet de suivi en PDF.</p></div></section>`);
   const puppy = state.puppies.find((item) => item.id === state.selectedPuppy) ?? state.puppies[0];
   state.selectedPuppy = puppy.id;
   state.weights = await listWeights(puppy.id);
   state.health = await listHealthEvents(puppy.id);
-  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Un résumé pour la famille</p><h1>Fiche propriétaire</h1><p>Imprimez ou choisissez « Enregistrer en PDF ».</p></header>
+  shell(`<section class="screen-stack"><header class="screen-heading"><p class="eyebrow">Un résumé pour la famille</p><h1>Carnet de suivi</h1><p>Un PDF propre à remettre à chaque futur propriétaire.</p></header>
     <label class="field-label">Choisir un animal<select data-share-puppy>${state.puppies.map((item) => `<option value="${item.id}" ${item.id === puppy.id ? "selected" : ""}>${esc(item.name)}</option>`).join("")}</select></label>
+    <div class="pdf-actions">
+      <button class="button button--primary button--wide" data-action="pdf-download">⬇ Télécharger le PDF</button>
+      <button class="button button--soft button--wide" data-action="pdf-share">↗ Partager le PDF</button>
+    </div>
     ${ownerCard(puppy)}
-    <button class="button button--primary button--wide" data-action="print-pdf">Imprimer / Enregistrer en PDF</button>
-    <button class="button button--soft button--wide" data-action="share-text">Partager les informations</button>
+    <p class="empty-inline">Le PDF contient l’identité, la courbe et l’historique complet des pesées, le carnet de santé, les prochaines échéances et un album photo. Les photos sont incluses.</p>
   </section>`);
+}
+
+// Crée le PDF de l'animal choisi puis le télécharge, ou ouvre le partage du téléphone (WhatsApp, e-mail…)
+async function exportPdf(share, button) {
+  const puppy = state.puppies.find((item) => item.id === state.selectedPuppy);
+  const litter = currentLitter();
+  if (!puppy || !litter) return;
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "Création du PDF…";
+  try {
+    const { buildPuppyPdf } = await import("./pdf.js");
+    const { blob, fileName } = await buildPuppyPdf({
+      puppy, litter,
+      breeder: { name: state.account.name, email: state.account.email },
+      owner: ownerOf(puppy),
+      collarName: collarColors[puppy.collar_color]?.[0] ?? "-",
+      speciesWord: currentAnimalWord(true),
+      weights: [...(await listWeights(puppy.id))].reverse(),
+      health: [...(await listHealthEvents(puppy.id))].reverse(),
+      reminders: upcomingFor(puppy),
+      photos: photosOf(puppy.id).map((photo) => photo.blob),
+      healthLabels: HEALTH_LABELS,
+      reminderLabels: REMINDER_LABELS,
+    });
+    const file = new File([blob], fileName, { type: "application/pdf" });
+    if (share && navigator.canShare?.({ files: [file] })) {
+      // Le téléphone ouvre son menu de partage ; fermer ce menu n'est pas une erreur
+      await navigator.share({ files: [file], title: `Carnet de suivi de ${puppy.name}` }).catch((error) => {
+        if (error.name !== "AbortError") throw error;
+      });
+    } else {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url; link.download = fileName; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    }
+  } catch (error) {
+    toastError(error);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
 }
 
 // Point central : recharge les données puis dessine l'onglet actif. À appeler après chaque modification.
@@ -718,16 +835,9 @@ root.addEventListener("click", async (event) => {
   else if (action === "add-health") renderHealthForm();
   else if (action === "close-health") { root.querySelector(".nested-modal")?.remove(); state.modal = ""; }
   else if (action === "switch-weigh") { state.tab = "weigh"; state.detailId = null; await render(); }
-  else if (action === "print-pdf") {
-    document.body.classList.add("printing-owner");
-    window.addEventListener("afterprint", () => document.body.classList.remove("printing-owner"), { once: true });
-    window.print();
-  } else if (action === "share-text") {
-    const puppy = state.puppies.find((item) => item.id === state.selectedPuppy);
-    const text = `${puppy?.name} · ${currentLitter()?.breed} · ${puppy?.latest_weight_g ?? puppy?.birth_weight_g} g`;
-    if (navigator.share) await navigator.share({ title: `Suivi de ${puppy?.name}`, text }).catch(() => {});
-    else if (navigator.clipboard) await navigator.clipboard.writeText(text);
-  } else if (action === "backup-export") {
+  else if (action === "pdf-download" || action === "pdf-share") { await exportPdf(action === "pdf-share", target); }
+  else if (action === "reload-app") { location.reload(); }
+  else if (action === "backup-export") {
     try {
       const backup = await createBackup();
       const url = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: "application/json" }));
@@ -934,10 +1044,18 @@ async function compressPhoto(file) {
   ));
 }
 
-// Active le service worker (public/sw.js) : c'est lui qui permet d'ouvrir l'app sans connexion internet
+// Active le service worker (public/sw.js) : c'est lui qui permet d'ouvrir l'app sans connexion internet.
+// Quand une nouvelle version prend le relais, on prévient l'utilisateur (ou on recharge si personne n'est connecté).
 if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) return; // première installation : rien à actualiser
+    if (state.account) { state.updateReady = true; void render(); } else location.reload();
+  });
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").catch((error) => console.error("Service worker indisponible", error));
+    navigator.serviceWorker.register("sw.js")
+      .then((registration) => registration.update())
+      .catch((error) => console.error("Service worker indisponible", error));
   });
 }
 

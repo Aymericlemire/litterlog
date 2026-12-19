@@ -14,7 +14,8 @@ LitterLog est une PWA mobile-first écrite en HTML, CSS et JavaScript natifs. El
 - Suppression d’un animal, d’une portée (avec toutes leurs données) ou d’une photo.
 - Clients, placements, reproducteurs, saillies, recettes et dépenses.
 - Rappels affichés dans l’application, sauvegarde/restauration JSON incluant les photos.
-- Fiche propriétaire imprimable ou enregistrable en PDF depuis le menu d’impression du téléphone ou du navigateur.
+- Carnet de suivi en vrai fichier PDF (A4, plusieurs pages si besoin) à télécharger ou partager (WhatsApp, e-mail…) : photo, identité, parents, propriétaire, courbe et historique complet des pesées, carnet de santé, prochaines échéances et album photo.
+- Mises à jour automatiques : l’application vérifie la dernière version à chaque ouverture et propose d’actualiser.
 
 Les comptes et leurs données ne sont ni hébergés ni synchronisés : ils n’existent que sur le téléphone où ils ont été créés. Il n’y a donc pas de « mot de passe oublié » possible, et la connexion est un verrou d’accès à l’application, pas un chiffrement des données. Les clés d’accès demandent HTTPS et un téléphone avec verrouillage d’écran. Les rappels sont affichés dans l’application ; ils ne déclenchent pas de notification système.
 
@@ -57,6 +58,7 @@ src/js/app.js              Écrans, formulaires et navigation
 src/js/db.js               Données d’un compte (IndexedDB) et sauvegardes
 src/js/accounts.js         Comptes, mots de passe et clés d’accès
 src/js/catalog.js          Races, types de soins, produits et types de rappels
+src/js/pdf.js              Génération du carnet de suivi en PDF (jsPDF, chargé à la demande)
 src/css/style.css          Styles mobile-first et impression
 ```
 
